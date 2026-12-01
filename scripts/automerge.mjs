@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// GitHub Action entry: squash-merge a ready PR when trusted checks and
-// Greptile pass.
+// GitHub Action entry: squash-merge a ready PR when trusted checks pass and
+// CodeRabbit approved its head.
 //
 // Runs from MAIN's copy of this file (the workflow checkouts the default
 // branch). A PR cannot weaken the policy by editing this script. Forks never
@@ -130,28 +130,64 @@ async function changedFiles(number) {
   return { files: items.map((f) => f.filename).filter(Boolean), complete: true };
 }
 
-// One pass over the PR's issue comments serves both gates: Greptile's summary
-// and the verify-teams-cli attestation are both posted there.
+// The verify attestation is a PR comment. Every comment goes to the decision,
+// carrying its author_association, because anyone at all can comment on a
+// public repo's PR and a claim from a stranger is worth nothing.
 async function commentEvidence(number) {
   const comments = await paginate(`/repos/${owner}/${repo}/issues/${number}/comments`);
-  if (!comments.complete) {
-    return { complete: false, summaryBody: null, attestations: [] };
-  }
-  const fromBot = (c) =>
-    c.user?.login === 'greptile-apps[bot]' || c.user?.login === 'greptile-apps';
-  const summaries = comments.items.filter(
-    (c) => fromBot(c) && /<!--\s*greptile_summary\s*-->/i.test(c.body || ''),
-  );
-  // Greptile edits the summary in place; take the last matching issue comment.
-  const summaryBody = summaries.length ? summaries[summaries.length - 1].body : null;
-  // The attestation is not from the bot, so every comment goes to the
-  // decision — carrying its author_association, because anyone at all can
-  // comment on a public repo's PR and a claim from a stranger is worth nothing.
+  if (!comments.complete) return { complete: false, attestations: [] };
   const attestations = comments.items.map((c) => ({
     body: c.body || '',
     authorAssociation: c.author_association ?? null,
   }));
-  return { complete: true, summaryBody, attestations };
+  return { complete: true, attestations };
+}
+
+// Every review on the PR, so the decision can take CodeRabbit's latest.
+async function reviewEvidence(number) {
+  const { items, complete } = await paginate(`/repos/${owner}/${repo}/pulls/${number}/reviews`);
+  if (!complete) return { complete: false, reviews: [] };
+  const reviews = items.map((r) => ({
+    login: r.user?.login ?? null,
+    state: r.state,
+    commitId: r.commit_id ?? null,
+    submittedAt: r.submitted_at ?? null,
+  }));
+  return { complete: true, reviews };
+}
+
+// CodeRabbit's review threads, every page of them, as { isResolved,
+// isOutdated, resolvedBy }. null (fail closed) when GraphQL errs or a page
+// can't be read.
+async function coderabbitThreads(number) {
+  const query = `query($owner: String!, $repo: String!, $n: Int!, $after: String) {
+    repository(owner: $owner, name: $repo) { pullRequest(number: $n) {
+      reviewThreads(first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes { isResolved isOutdated resolvedBy { login }
+          comments(first: 1) { nodes { author { login } } } } } } } }`;
+  const threads = [];
+  let after = null;
+  for (let page = 0; page < 20; page += 1) {
+    const { status, json } = await gh('/graphql', {
+      method: 'POST',
+      body: { query, variables: { owner, repo, n: number, after } },
+    });
+    const conn = json?.data?.repository?.pullRequest?.reviewThreads;
+    if (status !== 200 || json?.errors || !conn || !Array.isArray(conn.nodes)) return null;
+    for (const t of conn.nodes) {
+      // GraphQL names the app without the [bot] suffix the REST API adds.
+      if (t.comments?.nodes?.[0]?.author?.login !== 'coderabbitai') continue;
+      threads.push({
+        isResolved: Boolean(t.isResolved),
+        isOutdated: Boolean(t.isOutdated),
+        resolvedBy: t.resolvedBy?.login ?? null,
+      });
+    }
+    if (!conn.pageInfo?.hasNextPage) return threads;
+    after = conn.pageInfo.endCursor;
+  }
+  return null;
 }
 
 async function consider(number) {
@@ -162,10 +198,12 @@ async function consider(number) {
   }
   const fromFork = pr.head?.repo?.full_name !== pr.base?.repo?.full_name;
   const sha = pr.head?.sha;
-  const [checks, files, comments] = await Promise.all([
+  const [checks, files, comments, reviews, threads] = await Promise.all([
     checkRunsFor(sha),
     changedFiles(number),
     commentEvidence(number),
+    reviewEvidence(number),
+    coderabbitThreads(number),
   ]);
   if (!checks.complete) {
     log('skip', { number, reason: 'could not load a complete check-run list' });
@@ -179,6 +217,10 @@ async function consider(number) {
     log('skip', { number, reason: 'could not load the PR comments' });
     return;
   }
+  if (!reviews.complete) {
+    log('skip', { number, reason: 'could not load the PR reviews' });
+    return;
+  }
   const decision = shouldAutomerge({
     isDraft: Boolean(pr.draft),
     state: pr.state,
@@ -189,7 +231,8 @@ async function consider(number) {
     mergeable: pr.mergeable,
     checkRuns: checks.runs,
     changedFiles: files.files,
-    greptileSummaryBody: comments.summaryBody,
+    coderabbitReviews: reviews.reviews,
+    coderabbitThreads: threads,
     comments: comments.attestations,
     headSha: sha,
   });

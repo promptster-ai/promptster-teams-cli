@@ -149,8 +149,13 @@ Drove: <what you drove>. Evidence: <the paths you captured>."
 
 The SHA is the whole point. Push another commit and the attestation stops
 matching, so the PR blocks until you re-verify — verifying commit A and merging
-commit B is the failure this closes. Automerge also needs Greptile at 5/5 with
-no P1s; see `scripts/automerge-decision.mjs`.
+commit B is the failure this closes. Automerge also needs CodeRabbit's own check finished on
+that same commit, its approval of it, and none of its threads open (a resolve
+counts only if CodeRabbit made it or the code under it changed); see
+`scripts/automerge-decision.mjs`. If CodeRabbit never reviews a push (no
+`CodeRabbit` check on the head after a few minutes, as after an "Update
+branch" merge), post `@coderabbitai review` once; never more, since each
+call uses up its plan.
 
 Post it from an account that is an OWNER, MEMBER or COLLABORATOR on the repo.
 Anyone at all can comment on a public repo's PR, so the gate ignores a marker

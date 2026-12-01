@@ -8,15 +8,21 @@
 //
 // Draft is the verification gate. Ready-for-review means the agent (or a human)
 // ran verify-teams-cli. That is still a self-attestation — it is not a substitute
-// for CI or for Greptile. GitHub then squash-merges only when:
+// for CI or for CodeRabbit. GitHub then squash-merges only when:
 //
 //   1. The named CI jobs are green AND came from github-actions running the
 //      expected workflow PATHS (not a same-name job in a PR-added workflow).
 //   2. Those workflow files were not edited in the PR — otherwise the PR can
 //      gut ci.yml, keep the job names, and present a trivial success.
-//   3. Greptile has finished a pass on this PR, at 5/5 — or at 4/5 with no P1
-//      ever raised, which is a P2-only PR. Greptile's check-run conclusion is
-//      "we reviewed", not "safe to merge": it reports success even at 1/5.
+//   3. CodeRabbit's own check finished on THIS head SHA, its latest review
+//      approves that SHA, and none of its review threads is still open. A
+//      thread counts as closed only if CodeRabbit resolved it or the code
+//      under it changed (outdated): anyone with write access can click
+//      Resolve, so a resolve by the PR's author alone proves nothing. CodeRabbit approves only
+//      once nothing it raised is open (request_changes_workflow in
+//      .coderabbit.yaml); its approval of an earlier commit says nothing
+//      about a later push. (Greptile, which this gate read before, was
+//      dropped on 2026-12-01.)
 //   4. A verify-teams-cli attestation from a trusted author names THIS head SHA.
 //      Ready-for-review was only ever a self-attestation that nothing read;
 //      this makes it a machine-checked one. It does not prove the agent drove the app — it
@@ -24,7 +30,7 @@
 //      and it kills the stale-proof case: verify commit A, push commit B, and
 //      the attestation no longer matches the head SHA.
 //
-// Fail closed: a missing name, a missing app, a missing Greptile summary, a
+// Fail closed: a missing name, a missing app, no CodeRabbit approval of this SHA, a
 // missing or stale verification attestation, or a privileged-path edit does
 // not merge.
 
@@ -105,8 +111,12 @@ export const REQUIRED_CHECKS = [
     workflowPath: '.github/workflows/verify-map.yml',
   },
   {
-    name: 'Greptile Review',
-    appSlug: 'greptile-apps',
+    // CodeRabbit's own check run on the head: completed means it finished
+    // reviewing THIS commit. Its approval alone doesn't say that: it approves
+    // the moment its last thread is resolved, stamped with whatever the head
+    // is then, even a push it hasn't reviewed yet.
+    name: 'CodeRabbit',
+    appSlug: 'coderabbitai',
   },
 ];
 
@@ -124,13 +134,8 @@ export const PRIVILEGED_PATHS = [
   'scripts/automerge-decision.mjs',
 ];
 
-export const GREPTILE_MIN_CONFIDENCE = 5;
-
-// A 4/5 with no P1 ever raised is a P2-only PR. Measured over 40 PRs: every
-// single 4/5 had at least one finding, and 10 of 21 were P2-only — the
-// severity Greptile itself calls non-blocking. A flat 5/5 floor blocks a doc
-// nit exactly as hard as a correctness bug.
-export const GREPTILE_P2_ONLY_CONFIDENCE = 4;
+// CodeRabbit's GitHub App login. A human can't take a name ending in [bot].
+export const CODERABBIT_LOGIN = 'coderabbitai[bot]';
 
 // Who is allowed to attest. GitHub's author_association on a PR comment.
 // THIS REPO IS PUBLIC: anyone with a GitHub account can comment on a PR here,
@@ -198,11 +203,12 @@ export function shouldAutomerge(input) {
     }
   }
 
-  const greptileBlock = greptileBlocksMerge({
-    summaryBody: input.greptileSummaryBody,
-    minConfidence: input.greptileMinConfidence,
+  const coderabbitBlock = coderabbitBlocksMerge({
+    reviews: input.coderabbitReviews,
+    threads: input.coderabbitThreads,
+    headSha: input.headSha,
   });
-  if (greptileBlock) return { merge: false, reason: greptileBlock };
+  if (coderabbitBlock) return { merge: false, reason: coderabbitBlock };
 
   const verificationBlock = verificationBlocksMerge({
     comments: input.comments,
@@ -213,7 +219,7 @@ export function shouldAutomerge(input) {
   return {
     merge: true,
     reason:
-      'ready, trusted checks green, Greptile pass, verify-teams-cli attested for this SHA, no privileged-path edits',
+      'ready, trusted checks green, CodeRabbit approved this SHA, verify-teams-cli attested for this SHA, no privileged-path edits',
   };
 }
 
@@ -233,42 +239,41 @@ export function latestMatchingRun(checkRuns, spec) {
   return best;
 }
 
-export function greptileBlocksMerge({ summaryBody, minConfidence = GREPTILE_MIN_CONFIDENCE } = {}) {
-  // Which fields here are CURRENT, measured over 40 PRs of history:
-  //
-  //   Confidence Score  recomputed every review. Trustworthy.
-  //   Findings list     CUMULATIVE. Resolved findings keep their badge, so a
-  //                     5/5 summary reading "both findings are fully
-  //                     addressed" still carries a P1 image. Presence of a
-  //                     badge proves nothing about now.
-  //
-  // The asymmetry is what makes the badge usable at all: it only ever
-  // accumulates, so ABSENCE is reliable (that severity was never raised) even
-  // though presence is not. So: trust the score, and read the badge in the
-  // one direction the data supports.
-  if (!summaryBody || !/<!--\s*greptile_summary\s*-->/i.test(summaryBody)) {
-    return 'Greptile has not posted a review summary yet';
+export function coderabbitBlocksMerge({ reviews, threads, headSha } = {}) {
+  // reviews: this PR's reviews as { login, state, commitId, submittedAt }.
+  // threads: CodeRabbit's review threads as { isResolved, isOutdated,
+  // resolvedBy }, or null when they couldn't all be read. Unknowns fail closed.
+  if (!headSha) return 'no head SHA to check CodeRabbit\'s approval against — fail closed';
+  if (!Array.isArray(reviews)) return 'could not read the PR\'s reviews — fail closed';
+  const mine = reviews.filter((r) => r?.login === CODERABBIT_LOGIN && r?.state !== 'PENDING');
+  if (!mine.length) return 'CodeRabbit has not reviewed this PR yet';
+  // Its LATEST review decides, whatever its state: an approval followed by a
+  // comment-only review (findings in its body) is no longer an approval.
+  const latest = mine.reduce((a, b) => (submittedMs(b) >= submittedMs(a) ? b : a));
+  if (latest.state !== 'APPROVED') {
+    return `CodeRabbit's latest review is ${String(latest.state).toLowerCase()}, not an approval`;
   }
-  const m = summaryBody.match(/Confidence Score:\s*(\d+)\s*\/\s*5/i);
-  if (!m) return 'Greptile summary has no Confidence Score — fail closed';
-  const score = Number(m[1]);
+  const approved = String(latest.commitId || '').toLowerCase();
+  if (approved !== headSha.toLowerCase()) {
+    return `CodeRabbit approved ${approved.slice(0, 8) || 'no commit'}, not head ${headSha.slice(0, 8)} — wait for its review of this push`;
+  }
+  if (!Array.isArray(threads)) return 'could not read CodeRabbit\'s review threads — fail closed';
+  const open = openCoderabbitThreads(threads);
+  if (open > 0) {
+    return `${open} CodeRabbit review thread(s) still open (unresolved, or resolved by someone else with the code unchanged)`;
+  }
+  return null;
+}
 
-  // Narrative verdict overrides the number in the one direction that fails
-  // closed. Greptile writes this sentence per review, so it is current.
-  if (/not (?:yet )?safe to merge/i.test(summaryBody)) {
-    return 'Greptile summary says not safe to merge';
-  }
-
-  if (score >= minConfidence) return null;
-
-  // One below the floor with no P1 ever raised: P2-only, merge it.
-  if (score === GREPTILE_P2_ONLY_CONFIDENCE && !/badges\/p1\.svg/i.test(summaryBody)) {
-    return null;
-  }
-  if (score === GREPTILE_P2_ONLY_CONFIDENCE) {
-    return `Greptile confidence ${score}/5 and a P1 has been raised on this PR`;
-  }
-  return `Greptile confidence ${score}/5 is below ${minConfidence}/5`;
+// A thread is closed when CodeRabbit resolved it, or when someone resolved it
+// after the code under it changed (outdated). A resolve with the code untouched
+// by anyone else, such as the PR's own author, leaves it open.
+export function openCoderabbitThreads(threads) {
+  return threads.filter((t) => {
+    if (!t?.isResolved) return true;
+    if (String(t.resolvedBy || '').startsWith('coderabbitai')) return false;
+    return !t.isOutdated;
+  }).length;
 }
 
 export function verificationBlocksMerge({
@@ -310,5 +315,10 @@ export function verificationBlocksMerge({
 function startedMs(run) {
   if (!run.startedAt) return 0;
   const t = Date.parse(run.startedAt);
+  return Number.isFinite(t) ? t : 0;
+}
+
+function submittedMs(review) {
+  const t = Date.parse(review?.submittedAt ?? '');
   return Number.isFinite(t) ? t : 0;
 }
