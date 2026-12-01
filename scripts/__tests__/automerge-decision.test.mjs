@@ -416,8 +416,11 @@ test("the automerge workflow runs main's copy of the script, not the PR's", asyn
     /github\.event\.review\.user\.login == 'coderabbitai\[bot\]'/,
     "CodeRabbit's approval must retrigger the decision",
   );
-  assert.match(wf, /pull_request_review_thread:/, 'resolving a thread must re-run the decision');
-  assert.match(wf, /github\.event_name == 'pull_request_review_thread'/);
+  // Actions rejects pull_request_review_thread (webhook-only); listing it makes
+  // GitHub refuse the whole file. CodeRabbit's approval covers thread resolution.
+  assert.doesNotMatch(wf, /^\s*pull_request_review_thread:/m, 'Actions rejects this trigger');
+  assert.doesNotMatch(wf, /github\.event_name == 'pull_request_review_thread'/);
+  assert.match(wf, /pull_request_review:\s*\n\s*types: \[submitted\]/, "CodeRabbit's approval must re-run the decision");
   assert.match(wf, /issue_comment:/, 'must retry after an attestation is posted');
 
   // The PR-visible run is the pull_request_target one (the others execute
