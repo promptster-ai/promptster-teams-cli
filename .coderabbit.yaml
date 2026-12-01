@@ -1,6 +1,6 @@
 # CodeRabbit reviews every PR (Greptile was dropped 2026-12-01; greptile.json stays in case it comes back). Its
-# approval is a review that branch protection counts, so it approves only once everything it raised is resolved
-# (request_changes_workflow). A change to this file, to greptile.json or to .github/ still needs the owner
+# approval is a review that branch protection counts, so it approves only once none of its threads is open
+# (request_changes_workflow), under main's copy of this file. A change to this file, to greptile.json or to .github/ still needs the owner
 # (.github/CODEOWNERS), whatever any bot says.
 language: en-US
 reviews:
@@ -20,4 +20,6 @@ reviews:
         only when an existing test is wrong: it asserts the wrong behavior, cannot fail, or will break. Hold every change
         to the rules in this repository's AGENTS.md (and CLAUDE.md, where there is one).
 chat:
-  auto_reply: true
+  # Off: each reply in one of its threads would start a chat run, which uses up the plan. A @coderabbitai mention
+  # still gets an answer.
+  auto_reply: false
