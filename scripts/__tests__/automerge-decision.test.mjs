@@ -2,14 +2,14 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  GREPTILE_MIN_CONFIDENCE,
-  GREPTILE_P2_ONLY_CONFIDENCE,
+  CODERABBIT_LOGIN,
   PRIVILEGED_PATHS,
   REQUIRED_CHECK_NAMES,
   REQUIRED_CHECKS,
   TRUSTED_ATTESTER_ASSOCIATIONS,
   VERIFICATION_MARKER,
-  greptileBlocksMerge,
+  coderabbitBlocksMerge,
+  openCoderabbitThreads,
   shouldAutomerge,
   verificationBlocksMerge,
 } from '../automerge-decision.mjs';
@@ -35,10 +35,13 @@ function trustedSuccess() {
   }));
 }
 
-const CLEAN_GREPTILE = {
-  greptileSummaryBody: '<!-- greptile_summary -->\n<h2>Confidence Score: 5/5</h2>\nLooks good.',
-  greptileReviewComments: [],
-};
+const approval = (sha = HEAD_SHA, at = '2026-09-16T22:00:00Z', state = 'APPROVED') => ({
+  login: 'coderabbitai[bot]',
+  state,
+  commitId: sha,
+  submittedAt: at,
+});
+const CLEAN_CODERABBIT = { coderabbitReviews: [approval()], coderabbitThreads: [] };
 
 function decide(overrides = {}) {
   return shouldAutomerge({
@@ -53,17 +56,17 @@ function decide(overrides = {}) {
     changedFiles: ['README.md'],
     headSha: HEAD_SHA,
     comments: attested(),
-    ...CLEAN_GREPTILE,
+    ...CLEAN_CODERABBIT,
     ...overrides,
   });
 }
 
-test('merges a ready same-repo PR once trusted checks and Greptile pass', () => {
+test('merges a ready same-repo PR once trusted checks and CodeRabbit pass', () => {
   const r = decide();
   assert.equal(r.merge, true, r.reason);
 });
 
-test('refuses a draft even when CI and Greptile are green', () => {
+test('refuses a draft even when CI and CodeRabbit are green', () => {
   const r = decide({ isDraft: true });
   assert.equal(r.merge, false);
   assert.match(r.reason, /draft/);
@@ -79,7 +82,7 @@ test('refuses until every required check has reported from the trusted app', () 
   const r = decide({ checkRuns: trustedSuccess().slice(0, -1) });
   assert.equal(r.merge, false);
   assert.match(r.reason, /has not reported/);
-  assert.ok(r.reason.includes('Greptile Review'), r.reason);
+  assert.ok(r.reason.includes(REQUIRED_CHECK_NAMES.at(-1)), r.reason);
 });
 
 test('a same-name success from the wrong app does not authorize a merge', () => {
@@ -195,118 +198,8 @@ test('refuses closed and already-merged PRs', () => {
   assert.equal(decide({ merged: true }).merge, false);
 });
 
-test('Greptile check success is not enough without a summary', () => {
-  const r = decide({ greptileSummaryBody: null });
-  assert.equal(r.merge, false);
-  assert.match(r.reason, /summary/);
-});
-
-test('Greptile confidence below the floor blocks merge', () => {
-  const r = decide({
-    greptileSummaryBody: '<!-- greptile_summary -->\n<h2>Confidence Score: 1/5</h2>\nRough.',
-  });
-  assert.equal(r.merge, false);
-  assert.match(r.reason, /1\/5/);
-});
-
-test('the narrative verdict is checked before the score, and fails closed', () => {
-  // A summary can say 5/5 and "not safe to merge" in the same breath. The
-  // sentence is rewritten every review, so it is as current as the score —
-  // and when the two disagree, take the pessimistic one.
-  const r = decide({
-    greptileSummaryBody:
-      '<!-- greptile_summary -->\n<h2>Confidence Score: 1/5</h2>\nThis PR is not safe to merge until X.',
-  });
-  assert.equal(r.merge, false);
-  assert.match(r.reason, /not safe to merge/);
-});
-
-test('"not safe to merge" blocks even at 5/5', () => {
-  const r = decide({
-    greptileSummaryBody:
-      '<!-- greptile_summary -->\n<h2>Confidence Score: 5/5</h2>\nThis PR is not safe to merge until X.',
-  });
-  assert.equal(r.merge, false);
-  assert.match(r.reason, /not safe to merge/);
-});
-
-test('a 5/5 summary merges even with a stale P1 badge still listed', () => {
-  // Replaces a test that asserted the OPPOSITE. Measured on backend #974:
-  // Greptile rescored to 5/5 and wrote "both previous findings are fully
-  // addressed", but kept both badges in the Findings list. The list is
-  // cumulative; the score is not. Blocking on the badge made a resolved
-  // finding permanent, so the old assertion was deleted rather than loosened.
-  const r = decide({
-    greptileSummaryBody:
-      '<!-- greptile_summary -->\n<h2>Confidence Score: 5/5</h2>\nBoth previous findings are fully addressed.\n<img alt="P1" src="https://greptile-static-assets.s3.amazonaws.com/badges/p1.svg?v=9"> resolved',
-  });
-  assert.equal(r.merge, true, r.reason);
-});
-
-test('4/5 with only P2 findings merges — the nit tier', () => {
-  const r = decide({
-    greptileSummaryBody:
-      '<!-- greptile_summary -->\n<h2>Confidence Score: 4/5</h2>\n<img alt="P2" src="https://greptile-static-assets.s3.amazonaws.com/badges/p2.svg?v=9"> naming nit',
-  });
-  assert.equal(r.merge, true, r.reason);
-});
-
-test('4/5 with a P1 raised does not merge — ambiguous, fail closed', () => {
-  const r = decide({
-    greptileSummaryBody:
-      '<!-- greptile_summary -->\n<h2>Confidence Score: 4/5</h2>\n<img alt="P1" src="https://greptile-static-assets.s3.amazonaws.com/badges/p1.svg?v=9"> real bug',
-  });
-  assert.equal(r.merge, false);
-  assert.match(r.reason, /P1 has been raised/);
-});
-
-test('3/5 does not merge however clean the findings list looks', () => {
-  const r = decide({
-    greptileSummaryBody:
-      '<!-- greptile_summary -->\n<h2>Confidence Score: 3/5</h2>\nno badges here',
-  });
-  assert.equal(r.merge, false);
-  assert.match(r.reason, /3\/5 is below 5\/5/);
-});
-
-test('historical inline P1s do not block once the current summary is clean', () => {
-  const r = decide({
-    greptileSummaryBody: '<!-- greptile_summary -->\n<h2>Confidence Score: 5/5</h2>\nLooks good.',
-    greptileReviewComments: [
-      {
-        body: '<img alt="P1" src="https://greptile-static-assets.s3.amazonaws.com/badges/p1.svg?v=9"> already fixed',
-      },
-    ],
-  });
-  assert.equal(r.merge, true, r.reason);
-});
-
-test('a low-confidence summary with a P1 does not merge', () => {
-  const r = decide({
-    greptileSummaryBody: `<!-- greptile_summary -->
-<h2>Confidence Score: 1/5</h2>
-This PR is not safe to merge until automerge authenticates the required checks.
-<img alt="P1" src="https://greptile-static-assets.s3.amazonaws.com/badges/p1.svg?v=9">
-`,
-  });
-  assert.equal(r.merge, false);
-  assert.match(r.reason, /1\/5|P1|not safe/i);
-});
-
-test('Greptile P2 comments do not block at 5/5', () => {
-  const r = decide({
-    greptileSummaryBody: '<!-- greptile_summary -->\n<h2>Confidence Score: 5/5</h2>\nFine.',
-    greptileReviewComments: [
-      {
-        body: '<img alt="P2" src="https://greptile-static-assets.s3.amazonaws.com/badges/p2.svg?v=9"> nit',
-      },
-    ],
-  });
-  assert.equal(r.merge, true, r.reason);
-});
-
 test('refuses a PR with no verify-teams-cli attestation', () => {
-  const r = decide({ comments: [said('nice work'), said('<!-- greptile_summary --> ...')] });
+  const r = decide({ comments: [said('nice work'), said('LGTM, merging soon')] });
   assert.equal(r.merge, false);
   assert.match(r.reason, /no verify-teams-cli attestation/);
 });
@@ -399,18 +292,6 @@ test('the marker regex is not global — repeated exec must not skip', () => {
   assert.ok(VERIFICATION_MARKER.exec(body));
 });
 
-test('greptileBlocksMerge fails closed without a score', () => {
-  const reason = greptileBlocksMerge({
-    summaryBody: '<!-- greptile_summary --> we looked at it',
-    reviewComments: [],
-  });
-  assert.match(reason, /Confidence Score/);
-});
-
-// The gate this repo is porting away from is a required check that NEVER
-// reports: fail-closed then means never merge. Every name below was read off a
-// live check-run list first; this test is what keeps it that way when a job is
-// renamed.
 test('REQUIRED_CHECKS stay in lockstep with this repo\'s real workflow jobs', async () => {
   const { readFileSync } = await import('node:fs');
   const wf = (p) => readFileSync(new URL(`../../${p}`, import.meta.url), 'utf8');
@@ -436,7 +317,7 @@ test('REQUIRED_CHECKS stay in lockstep with this repo\'s real workflow jobs', as
   assert.match(wf_secret_scan_yml, /name: gitleaks/);
   assert.match(wf_verify_map_yml, /name: Verification map anchors/);
 
-  assert.deepEqual(REQUIRED_CHECK_NAMES, [
+  assert.deepEqual(REQUIRED_CHECK_NAMES.slice(0, -1), [
     'build & test (ubuntu-latest)',
     'build & test (macos-latest)',
     'autostart smoke (ubuntu-latest)',
@@ -452,7 +333,6 @@ test('REQUIRED_CHECKS stay in lockstep with this repo\'s real workflow jobs', as
     'CodeQL analyze (go)',
     'gitleaks',
     'Verification map anchors',
-    'Greptile Review',
   ]);
 
   assert.equal(REQUIRED_CHECKS[0].appSlug, 'github-actions');
@@ -485,11 +365,9 @@ test('REQUIRED_CHECKS stay in lockstep with this repo\'s real workflow jobs', as
   assert.equal(REQUIRED_CHECKS[13].workflowPath, '.github/workflows/secret-scan.yml');
   assert.equal(REQUIRED_CHECKS[14].appSlug, 'github-actions');
   assert.equal(REQUIRED_CHECKS[14].workflowPath, '.github/workflows/verify-map.yml');
-  assert.equal(REQUIRED_CHECKS[15].appSlug, 'greptile-apps');
-  assert.equal(REQUIRED_CHECKS[15].workflowPath, undefined);
 
-  assert.equal(GREPTILE_MIN_CONFIDENCE, 5);
-  assert.equal(GREPTILE_P2_ONLY_CONFIDENCE, 4);
+  assert.equal(CODERABBIT_LOGIN, 'coderabbitai[bot]');
+  assert.deepEqual(REQUIRED_CHECKS.at(-1), { name: 'CodeRabbit', appSlug: 'coderabbitai' });
   assert.deepEqual(TRUSTED_ATTESTER_ASSOCIATIONS, ['OWNER', 'MEMBER', 'COLLABORATOR']);
 
   // The decision test has to actually run inside a check the gate requires,
@@ -530,10 +408,17 @@ test("the automerge workflow runs main's copy of the script, not the PR's", asyn
   assert.equal(wf.includes('github.event.pull_request.head.sha'), false);
   assert.match(
     wf,
-    /github\.event\.check_run\.app\.slug == 'greptile-apps'/,
-    'check_run must be limited to Greptile — its own (github-actions) check_run would retrigger it forever',
+    /github\.event\.check_run\.app\.slug == 'coderabbitai'/,
+    'check_run must be limited to CodeRabbit — its own (github-actions) check_run would retrigger it forever',
   );
-  assert.match(wf, /issue_comment:/, 'must retry after Greptile posts its summary');
+  assert.match(
+    wf,
+    /github\.event\.review\.user\.login == 'coderabbitai\[bot\]'/,
+    "CodeRabbit's approval must retrigger the decision",
+  );
+  assert.match(wf, /pull_request_review_thread:/, 'resolving a thread must re-run the decision');
+  assert.match(wf, /github\.event_name == 'pull_request_review_thread'/);
+  assert.match(wf, /issue_comment:/, 'must retry after an attestation is posted');
 
   // The PR-visible run is the pull_request_target one (the others execute
   // against main), so it must not share a concurrency group with the
@@ -554,7 +439,7 @@ test("the automerge workflow runs main's copy of the script, not the PR's", asyn
     /if \[ ! -f scripts\/automerge\.mjs \]; then/,
     'must no-op when the default branch does not have the script yet',
   );
-  // Without this the gate deadlocks: once CI and Greptile have finished there
+  // Without this the gate deadlocks: once CI and CodeRabbit have finished there
   // is no event left to fire, so the attestation the decision is waiting for
   // would be posted and never read.
   assert.match(
@@ -563,4 +448,116 @@ test("the automerge workflow runs main's copy of the script, not the PR's", asyn
     'an attestation comment must retrigger the merge decision',
   );
   assert.match(wf, /AUTOMERGE_BASE_REF: main/, 'this repo\'s default branch is main');
+});
+
+test('no CodeRabbit review at all does not merge', () => {
+  const r = decide({ coderabbitReviews: [] });
+  assert.equal(r.merge, false);
+  assert.match(r.reason, /not reviewed/);
+});
+
+test('reviews that could not be read fail closed', () => {
+  const r = decide({ coderabbitReviews: undefined });
+  assert.equal(r.merge, false);
+  assert.match(r.reason, /fail closed/);
+});
+
+test('an approval of an earlier commit does not carry a later push', () => {
+  const r = decide({ coderabbitReviews: [approval('0123456789abcdef0123456789abcdef01234567')] });
+  assert.equal(r.merge, false);
+  assert.match(r.reason, /not head/);
+});
+
+test('changes requested after an approval blocks', () => {
+  const r = decide({
+    coderabbitReviews: [approval(), approval(HEAD_SHA, '2026-09-16T23:00:00Z', 'CHANGES_REQUESTED')],
+  });
+  assert.equal(r.merge, false);
+  assert.match(r.reason, /changes_requested/);
+});
+
+test('a comment-only review after the approval is no longer an approval', () => {
+  const r = decide({
+    coderabbitReviews: [approval(), approval(HEAD_SHA, '2026-09-16T23:00:00Z', 'COMMENTED')],
+  });
+  assert.equal(r.merge, false);
+  assert.match(r.reason, /commented/);
+});
+
+test('a later approval of the head clears an earlier request for changes', () => {
+  const r = decide({
+    coderabbitReviews: [
+      approval(HEAD_SHA, '2026-09-16T21:30:00Z', 'CHANGES_REQUESTED'),
+      approval(HEAD_SHA, '2026-09-16T22:30:00Z'),
+    ],
+  });
+  assert.equal(r.merge, true, r.reason);
+});
+
+test('an approval from anyone but CodeRabbit does not stand in for it', () => {
+  const r = decide({
+    coderabbitReviews: [{ ...approval(), login: 'coderabbitai' }, { ...approval(), login: 'someone' }],
+  });
+  assert.equal(r.merge, false);
+  assert.match(r.reason, /not reviewed/);
+});
+
+const thread = (over = {}) => ({ isResolved: false, isOutdated: false, resolvedBy: null, ...over });
+
+test('an unresolved CodeRabbit thread blocks even with its approval', () => {
+  const r = decide({ coderabbitThreads: [thread(), thread()] });
+  assert.equal(r.merge, false);
+  assert.match(r.reason, /2 CodeRabbit review thread/);
+});
+
+test("a thread the PR's author resolved with the code unchanged still blocks", () => {
+  const r = decide({ coderabbitThreads: [thread({ isResolved: true, resolvedBy: 'cursor-agent' })] });
+  assert.equal(r.merge, false);
+  assert.match(r.reason, /resolved by someone else/);
+});
+
+test('a thread resolved by CodeRabbit, or resolved after the code changed, is closed', () => {
+  assert.equal(
+    openCoderabbitThreads([
+      thread({ isResolved: true, resolvedBy: 'coderabbitai' }),
+      thread({ isResolved: true, resolvedBy: 'pa-arth', isOutdated: true }),
+    ]),
+    0,
+  );
+  const r = decide({
+    coderabbitThreads: [thread({ isResolved: true, resolvedBy: 'coderabbitai' })],
+  });
+  assert.equal(r.merge, true, r.reason);
+});
+
+test('an outdated thread nobody resolved still blocks', () => {
+  assert.equal(openCoderabbitThreads([thread({ isOutdated: true })]), 1);
+});
+
+test('threads that could not be read fail closed', () => {
+  for (const coderabbitThreads of [null, undefined, 'x', 3]) {
+    const r = decide({ coderabbitThreads });
+    assert.equal(r.merge, false, String(coderabbitThreads));
+    assert.match(r.reason, /fail closed/);
+  }
+});
+
+test("an approval waits for CodeRabbit's own check to finish on the head", () => {
+  const checks = trustedSuccess().map((c) =>
+    c.name === 'CodeRabbit' ? { ...c, status: 'in_progress', conclusion: null } : c,
+  );
+  const r = decide({ checkRuns: checks });
+  assert.equal(r.merge, false);
+  assert.match(r.reason, /still in_progress: CodeRabbit/);
+});
+
+test('coderabbitBlocksMerge fails closed with no head SHA', () => {
+  assert.match(coderabbitBlocksMerge({ reviews: [approval()], openThreads: 0 }), /fail closed/);
+});
+
+test('a pending (unsubmitted) review is ignored', () => {
+  const r = decide({
+    coderabbitReviews: [approval(), approval(HEAD_SHA, '2026-09-16T23:00:00Z', 'PENDING')],
+  });
+  assert.equal(r.merge, true, r.reason);
 });

@@ -1,14 +1,15 @@
 name: Automerge
 
-# Squash-merge a ready PR once trusted CI + Greptile pass. Draft PRs never
+# Squash-merge a ready PR once trusted CI passes and CodeRabbit approved its
+# head. Draft PRs never
 # merge: Cloud Agents open a draft BEFORE they finish verify-teams-cli, and CI
 # going green on that draft is not verification. Marking the PR ready is the
 # agent's signal that the live proof holds — not the merge.
 #
 # Checks are bound to GitHub App + workflow path, not name alone, so a PR
-# cannot gut ci.yml / add a decoy workflow and keep the job titles. Greptile's
-# check-run success only means "we reviewed"; the decision script also requires
-# confidence 5/5 and zero P1 comments.
+# cannot gut ci.yml / add a decoy workflow and keep the job titles. Review is
+# CodeRabbit's: its latest review must approve the head SHA with none of its
+# threads open (Greptile, read here before, was dropped on 2026-12-01).
 #
 # Ready-for-review used to be the only verification signal, and nothing read it.
 # The decision script now also requires a verify-teams-cli attestation naming the
@@ -39,6 +40,10 @@ on:
     types: [completed]
   issue_comment:
     types: [created, edited]
+  pull_request_review:
+    types: [submitted]
+  pull_request_review_thread:
+    types: [resolved, unresolved]
   # No pull_request_review trigger: the decision reads check runs and issue
   # comments only, never reviews, so every review event was a billed no-op.
 
@@ -82,28 +87,28 @@ jobs:
     name: Automerge on green
     # Ignore our own check_run or this workflow retriggers itself forever.
     # Ignore fork pull_request_target (decision script also refuses forks).
-    # issue_comment / pull_request_review re-evaluate after Greptile posts, and
-    # after an attestation lands — without that second case a PR whose checks
+    # check_run / pull_request_review re-evaluate after CodeRabbit finishes or
+    # approves, and issue_comment after an attestation lands — without that second case a PR whose checks
     # and review already finished has no event left to fire, so posting the
     # marker it is waiting for would never be read. Letting any commenter
     # retrigger is safe: the job runs main's script, which re-derives every
     # signal from the API. A comment cannot fake a check run or a review.
     # Every run bills at least a minute, so the filters below drop events that
     # cannot change the decision: drafts never merge (ready_for_review re-fires),
-    # the only non-Actions required check is Greptile's (which also keeps our own
-    # check_run from retriggering this forever), and the only Greptile comment
-    # the script reads is the one carrying the greptile_summary marker.
+    # check_run is limited to CodeRabbit's (which also keeps our own check_run
+    # from retriggering this forever), and a review only counts from CodeRabbit.
     if: >
       (github.event_name == 'pull_request_target' &&
        github.event.pull_request.head.repo.full_name == github.repository &&
        !github.event.pull_request.draft) ||
       (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request') ||
       (github.event_name == 'check_run' &&
-       github.event.check_run.app.slug == 'greptile-apps') ||
+       github.event.check_run.app.slug == 'coderabbitai') ||
+      (github.event_name == 'pull_request_review' &&
+       github.event.review.user.login == 'coderabbitai[bot]') ||
+      github.event_name == 'pull_request_review_thread' ||
       (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
-       ((github.event.comment.user.login == 'greptile-apps[bot]' &&
-         contains(github.event.comment.body, 'greptile_summary')) ||
-        contains(github.event.comment.body, 'verified: verify-teams-cli')))
+       contains(github.event.comment.body, 'verified: verify-teams-cli'))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
