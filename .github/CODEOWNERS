@@ -14,6 +14,7 @@
 
 # --- Supply chain: build, release, install, distribution ---
 /.github/               @pa-arth
+/.coderabbit.yaml       @pa-arth
 /install.sh             @pa-arth
 /Makefile               @pa-arth
 /npm/                   @pa-arth
