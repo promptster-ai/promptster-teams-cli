@@ -36,6 +36,9 @@ import (
 // fileRefs is one repository's refs as read from disk.
 type fileRefs struct {
 	gitdir, common string
+	// packed, when set, is packed-refs as already read this poll and not
+	// changed since (see pollPackedRefs); nil reads the file now.
+	packed *[]byte
 }
 
 // maxSymrefDepth matches git's own limit on following symbolic refs.
@@ -59,6 +62,9 @@ func openFileRefs(root string) (fileRefs, bool) {
 
 // packedRaw reads packed-refs now. A missing file is empty.
 func (r fileRefs) packedRaw() ([]byte, bool) {
+	if r.packed != nil {
+		return *r.packed, true
+	}
 	data, err := os.ReadFile(filepath.Join(r.common, "packed-refs")) // #nosec G304 G703 -- the repository's own packed-refs; read locally, never emitted.
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, true

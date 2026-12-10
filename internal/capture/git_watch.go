@@ -1,6 +1,7 @@
 package capture
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -510,55 +511,26 @@ func (m *heldMemoT) store(checkout, headSig string, asked []string, read map[str
 // reader cannot resolve exactly, or whose ancestry can change without HEAD
 // moving (a shallow clone, grafts, replace refs); the caller then asks git
 // without the memo.
+//
+// HEAD itself, the loose ref and the ancestry overrides are read on every call:
+// they are a few small files, and a checkout can switch branch between two
+// passes of one poll. Only packed-refs, the one large read, comes from
+// pollPackedRefs.
 func checkoutHeadSig(checkout string) (string, bool) {
-	if e, hit := pollHeadSigs.get(checkout); hit && (!e.ok || e.unchanged()) {
-		return e.sig, e.ok
+	r, ok := openFileRefs(checkout)
+	if !ok || ancestryOverridden(r.common) {
+		return "", false
 	}
-	e := readCheckoutHeadSig(checkout)
-	pollHeadSigs.put(checkout, e)
-	return e.sig, e.ok
-}
-
-// pollHeadSigs remembers each checkout's HEAD signature for ONE git-watch poll.
-//
-// Every worktree of a repo is polled as its own root, and each root with new
-// commits asks every sibling for its HEAD (newSiblingLineage). With 287
-// worktrees of one repo that was 287 x 286 reads of the same HEADs and the same
-// packed-refs on every commit to main. Within a poll they are read once each:
-// the poll already treats the repository as one snapshot, so a HEAD that moves
-// mid-poll is seen on the next poll, as it would be had it moved just after.
-// Outside a poll (tests, other callers) nothing is remembered.
-//
-// What can change ancestry without moving HEAD (shallow, grafts, replace refs)
-// is not left to the poll's snapshot: commitsHeldBy keeps its answers across
-// polls under the HEAD sha, so one read while a replacement briefly existed
-// would outlive it. Each hit rechecks those with a few stats (unchanged), and
-// packed-refs, whose read is what this memo saves, by its size and mtime.
-var pollHeadSigs headSigMemo
-
-type headSigMemo struct {
-	mu sync.Mutex
-	m  map[string]headSig // nil outside a poll
-}
-
-type headSig struct {
-	sig    string
-	ok     bool
-	common string      // the repository's common git dir, when ok
-	packed os.FileInfo // packed-refs as it was read (nil: none), when ok
-}
-
-// unchanged reports whether nothing that could change ancestry without moving
-// HEAD has appeared since e was read.
-func (e headSig) unchanged() bool {
-	if ancestryOverridden(e.common) {
-		return false
+	packed, ok := pollPackedRefs.read(r.common)
+	if !ok || bytes.Contains(packed, []byte(" refs/replace/")) {
+		return "", false
 	}
-	now, err := os.Stat(filepath.Join(e.common, "packed-refs"))
-	if e.packed == nil || err != nil {
-		return e.packed == nil && os.IsNotExist(err)
+	r.packed = &packed
+	_, sha, ok := r.head()
+	if !ok || sha == "" {
+		return "", false // unborn, or mid-update: no memo this time
 	}
-	return now.Size() == e.packed.Size() && now.ModTime().Equal(e.packed.ModTime())
+	return sha, true
 }
 
 // ancestryOverridden reports a shallow clone, grafts, or a loose replace ref.
@@ -572,10 +544,31 @@ func ancestryOverridden(common string) bool {
 	return err == nil && len(replaced) > 0
 }
 
-// begin starts remembering for one poll and returns the call that ends it.
-func (h *headSigMemo) begin() func() {
+// pollPackedRefs keeps each repository's packed-refs for ONE git-watch poll.
+//
+// Every worktree of a repo is polled as its own root, and each root with new
+// commits asks every sibling for its HEAD (newSiblingLineage). With 287
+// worktrees of one repo that read the same 190 KB packed-refs 287 x 286 times
+// on every commit to main. Within a poll it is read once per repository, and
+// reused while its size and mtime are unchanged, so a rewrite mid-poll (a new
+// replace ref, a pack-refs) is read again at once. Outside a poll (tests,
+// other callers) it is always read now.
+var pollPackedRefs packedRefsMemo
+
+type packedRefsMemo struct {
+	mu sync.Mutex
+	m  map[string]packedSnap // by common dir; nil outside a poll
+}
+
+type packedSnap struct {
+	info os.FileInfo // nil: no packed-refs file
+	data []byte
+}
+
+// begin starts keeping for one poll and returns the call that ends it.
+func (h *packedRefsMemo) begin() func() {
 	h.mu.Lock()
-	h.m = map[string]headSig{}
+	h.m = map[string]packedSnap{}
 	h.mu.Unlock()
 	return func() {
 		h.mu.Lock()
@@ -584,46 +577,45 @@ func (h *headSigMemo) begin() func() {
 	}
 }
 
-func (h *headSigMemo) get(checkout string) (headSig, bool) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	e, hit := h.m[checkout]
-	return e, hit
-}
-
-func (h *headSigMemo) put(checkout string, e headSig) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.m != nil {
-		h.m[checkout] = e
+// read returns common's packed-refs (nil when there is none).
+func (h *packedRefsMemo) read(common string) ([]byte, bool) {
+	path := filepath.Join(common, "packed-refs")
+	// Stat before the read: a write in between shows as a change next time.
+	info, err := os.Stat(path)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, false
 	}
-}
-
-// readCheckoutHeadSig is checkoutHeadSig read from the files now.
-func readCheckoutHeadSig(checkout string) headSig {
-	r, ok := openFileRefs(checkout)
+	if err != nil {
+		info = nil
+	}
+	h.mu.Lock()
+	snap, hit := h.m[common]
+	active := h.m != nil
+	h.mu.Unlock()
+	if hit && sameFile(snap.info, info) {
+		return snap.data, true
+	}
+	data, ok := fileRefs{common: common}.packedRaw()
 	if !ok {
-		return headSig{}
+		return nil, false
 	}
-	// Ancestry can also change while HEAD stays put: deepening a shallow clone,
-	// grafts, or `git replace`. Such repositories are not memoized at all.
-	if ancestryOverridden(r.common) {
-		return headSig{}
+	if active {
+		h.mu.Lock()
+		if h.m != nil {
+			h.m[common] = packedSnap{info: info, data: data}
+		}
+		h.mu.Unlock()
 	}
-	// Stat before the read: a write in between shows as a change on the next hit.
-	packedInfo, err := os.Stat(filepath.Join(r.common, "packed-refs"))
-	if err != nil && !os.IsNotExist(err) {
-		return headSig{}
+	return data, true
+}
+
+func sameFile(a, b os.FileInfo) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
 	}
-	packed, ok := r.packedRaw()
-	if !ok || strings.Contains(string(packed), " refs/replace/") {
-		return headSig{}
-	}
-	_, sha, ok := r.head()
-	if !ok || sha == "" {
-		return headSig{} // unborn, or mid-update: no memo this time
-	}
-	return headSig{sig: sha, ok: true, common: r.common, packed: packedInfo}
+	// git rewrites packed-refs by renaming a new file over it, so a rewrite is
+	// a new inode even within one mtime tick.
+	return os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
 }
 
 // checkoutGitDirs returns checkout's own git dir and its repository's common
@@ -1773,7 +1765,7 @@ func pollGitWatch(roots []string, originSession ...Session) (map[string][]string
 // needs to run its one `git show` per commit.
 func pollGitWatchWorkspace(session Session) {
 	nowMs := time.Now().UnixMilli() // one clock read, threaded to every pass
-	defer pollHeadSigs.begin()()
+	defer pollPackedRefs.begin()()
 
 	// The poll set is three sources unioned and deduped:
 	//   1. workspace roots (workspace + its worktrees) — the explicit case;

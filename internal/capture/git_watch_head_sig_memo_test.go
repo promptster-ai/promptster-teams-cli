@@ -6,9 +6,9 @@ import (
 	"testing"
 )
 
-// Within one poll a checkout's HEAD is read once; outside a poll, and in the
-// next one, a moved HEAD is seen at once.
-func TestHeadSigIsReadOncePerPoll(t *testing.T) {
+// Within one poll packed-refs is read once per repository, while HEAD is
+// resolved on every call: a commit or a branch switch mid-poll is seen at once.
+func TestHeadSigReadsPackedRefsOncePerPoll(t *testing.T) {
 	isolateCaptureRoots(t)
 	repo := t.TempDir()
 	gitInitWithRemote(t, repo)
@@ -26,30 +26,26 @@ func TestHeadSigIsReadOncePerPoll(t *testing.T) {
 		}
 		return s
 	}
-
 	commit("a")
-	first := sig()
-	commit("b")
-	second := sig()
-	if second == first {
-		t.Fatal("outside a poll, a moved HEAD was not seen")
-	}
+	gitCmd(t, repo, "pack-refs", "--all") // HEAD's branch now lives in packed-refs
 
-	end := pollHeadSigs.begin()
-	inPoll := sig()
-	commit("c")
-	if again := sig(); again != inPoll {
-		t.Fatalf("within one poll HEAD was read twice: %s then %s", inPoll, again)
+	end := pollPackedRefs.begin()
+	defer func() { end() }()
+	first := sig()
+	if _, kept := pollPackedRefs.m[filepath.Join(repo, ".git")]; !kept {
+		t.Fatal("packed-refs not kept for the poll")
+	}
+	commit("b")
+	if second := sig(); second == first {
+		t.Fatal("a commit mid-poll was not seen")
+	}
+	gitCmd(t, repo, "switch", "-q", "-c", "other", "HEAD~1")
+	if third := sig(); third != first {
+		t.Fatalf("a branch switch mid-poll was not seen: %s, want %s", third, first)
 	}
 	end()
-
-	if after := sig(); after == inPoll {
-		t.Fatal("after the poll ended, the remembered HEAD was still served")
-	}
-	end = pollHeadSigs.begin()
-	defer end()
-	if next := sig(); next == inPoll {
-		t.Fatal("the next poll served the last poll's HEAD")
+	if pollPackedRefs.m != nil {
+		t.Fatal("packed-refs kept after the poll ended")
 	}
 }
 
@@ -66,7 +62,7 @@ func TestHeadSigMemoRechecksReplaceRefs(t *testing.T) {
 	gitCmd(t, repo, "commit", "-q", "-m", "a")
 	gitCmd(t, repo, "commit", "-q", "--allow-empty", "-m", "b")
 
-	end := pollHeadSigs.begin()
+	end := pollPackedRefs.begin()
 	defer func() { end() }()
 	if _, ok := checkoutHeadSig(repo); !ok {
 		t.Fatal("plain repo not memoizable")
@@ -79,7 +75,7 @@ func TestHeadSigMemoRechecksReplaceRefs(t *testing.T) {
 
 	// The same through packed-refs, in a fresh poll that first memoized it clean.
 	gitCmd(t, repo, "replace", "-d", "HEAD")
-	end = pollHeadSigs.begin()
+	end = pollPackedRefs.begin()
 	if _, ok := checkoutHeadSig(repo); !ok {
 		t.Fatal("repo not memoizable once the replace ref was gone")
 	}
