@@ -110,6 +110,15 @@ func (s rootStore[T]) foldLegacyUnlocked() bool {
 	} else if err != nil {
 		return false
 	} else {
+		// A fold that fails partway takes back the copies it made, so its retry
+		// doesn't mistake them for a root's own, newer, file.
+		var copied []string
+		undo := func() bool {
+			for _, key := range copied {
+				_ = os.Remove(s.file(key))
+			}
+			return false
+		}
 		for _, key := range s.roots(led) {
 			info, err := os.Stat(s.file(key))
 			switch {
@@ -120,10 +129,11 @@ func (s rootStore[T]) foldLegacyUnlocked() bool {
 				// written, the old file is the root's only state, so it stays and
 				// the store waits (the watcher skips its poll) until it can.
 				if !s.writeIn(s.folder(), key, led, nil) {
-					return false
+					return undo()
 				}
+				copied = append(copied, key)
 			default:
-				return false // something unusable at the root's path: keep the old file
+				return undo() // something unusable at the root's path: keep the old file
 			}
 		}
 	}

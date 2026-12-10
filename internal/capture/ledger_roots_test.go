@@ -96,13 +96,16 @@ func TestLegacyLedgerReappearingRepairsAndSkipsPerRoot(t *testing.T) {
 		t.Fatal("store usable while a root's only copy could not be written")
 	}
 	mustStat(t, durabilityStore.legacyPath())
+	// The failed fold took back what it copied: an older daemon's later write
+	// to the old file must still win on the retry.
+	writeLegacy(t, "durability.json", `{"v":1,"roots":{},"cursors":{"a":"newer-a","b":"old-b","c":"old-c"}}`)
 	if err := os.Remove(blocker); err != nil {
 		t.Fatal(err)
 	}
 	if !durabilityStore.usable() {
 		t.Fatal("store still unusable once the root could be copied")
 	}
-	for key, want := range map[string]string{"a": "old-a", "b": "old-b", "c": "old-c", "z": "1"} {
+	for key, want := range map[string]string{"a": "newer-a", "b": "old-b", "c": "old-c", "z": "1"} {
 		if c, ok := durabilityCursor(key); !ok || c != want {
 			t.Fatalf("root %s = %q (ok=%v), want %q", key, c, ok, want)
 		}
