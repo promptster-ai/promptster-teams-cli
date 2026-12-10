@@ -125,3 +125,27 @@ func TestMutateAllRoundTrips(t *testing.T) {
 		t.Fatal("a path-like root key was written outside the store")
 	}
 }
+
+// A split that can't write a root keeps the legacy file, so nothing is lost and
+// the next touch retries.
+func TestLegacySplitKeepsFileWhenAWriteFails(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PROMPTSTER_STATE_DIR", dir)
+	writeLegacy(t, "durability.json", `{"v":1,"roots":{},"cursors":{"a":"sha-a"}}`)
+	// A plain file where the store's folder should be makes every root write fail.
+	if err := os.WriteFile(filepath.Join(dir, "durability"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = durabilityCursor("a")
+	mustStat(t, filepath.Join(dir, "durability.json"))
+
+	if err := os.Remove(filepath.Join(dir, "durability")); err != nil {
+		t.Fatal(err)
+	}
+	if c := durabilityCursor("a"); c != "sha-a" {
+		t.Fatalf("cursor after the retried split = %q", c)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "durability.json")); !os.IsNotExist(err) {
+		t.Fatal("legacy file left after a successful split")
+	}
+}

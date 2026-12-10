@@ -67,8 +67,8 @@ func (s rootStore[T]) foldLegacyUnlocked() {
 	var led T
 	if json.Unmarshal(data, &led) == nil && s.valid(led) {
 		for _, key := range s.roots(led) {
-			if _, err := os.Stat(s.file(key)); os.IsNotExist(err) {
-				s.writeUnlocked(key, led, nil)
+			if _, err := os.Stat(s.file(key)); err != nil && !s.writeUnlocked(key, led, nil) {
+				return // keep the legacy file until every root is out of it; retried next touch
 			}
 		}
 	}
@@ -95,30 +95,39 @@ func (s rootStore[T]) readUnlocked(key string) (T, []byte) {
 
 // writeUnlocked saves key's entries of led, skipping the write when the bytes
 // are what was read, and removing the file once the root has no entries left.
-// Best-effort, like the single-file ledger: I/O failure never blocks the caller.
-func (s rootStore[T]) writeUnlocked(key string, led T, prev []byte) {
+// It reports whether the root is saved (a key that can't be a file name never
+// is). Best-effort for callers, like the single-file ledger: I/O failure never
+// blocks them; only the legacy split checks it.
+func (s rootStore[T]) writeUnlocked(key string, led T, prev []byte) bool {
 	if !rootFileKey.MatchString(key) {
-		return
+		return true // nothing a file could hold; dropping it loses nothing readable
 	}
 	own := s.only(led, key)
 	if len(s.roots(own)) == 0 {
 		if prev != nil {
 			_ = os.Remove(s.file(key))
 		}
-		return
+		return true
 	}
 	data, err := json.Marshal(own)
-	if err != nil || bytes.Equal(data, prev) {
-		return
+	if err != nil {
+		return false
+	}
+	if bytes.Equal(data, prev) {
+		return true
 	}
 	if err := os.MkdirAll(s.folder(), 0o700); err != nil {
-		return
+		return false
 	}
 	tmp := s.file(key) + ".tmp"
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return
+		return false
 	}
-	_ = os.Rename(tmp, s.file(key))
+	if err := os.Rename(tmp, s.file(key)); err != nil {
+		_ = os.Remove(tmp)
+		return false
+	}
+	return true
 }
 
 // peek runs a read-only fn on one root's ledger.
