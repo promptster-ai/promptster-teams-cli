@@ -1,6 +1,7 @@
 package capture
 
 import (
+	"bytes"
 	"errors"
 	"io/fs"
 	"os"
@@ -76,20 +77,22 @@ func (r fileRefs) packedRaw() ([]byte, bool) {
 
 // packedRef finds one ref's line in packed-refs, read now, without building a
 // map: the common question needs one line of a file that can be megabytes.
+//
+// It scans the bytes in place. It used to convert the REST of the file to a
+// string to find each line's end, copying O(n^2) bytes per lookup: 26 ms on a
+// 190 KB packed-refs, asked for every sibling worktree of every polled root
+// (287 worktrees of one repo), which held the watch daemon at ~2 cores.
 func (r fileRefs) packedRef(name string) (sha string, found, ok bool) {
 	data, ok := r.packedRaw()
 	if !ok {
 		return "", false, false
 	}
 	for len(data) > 0 {
-		line := data
-		if i := strings.IndexByte(string(data), '\n'); i >= 0 {
-			line, data = data[:i], data[i+1:]
-		} else {
-			data = nil
-		}
-		sha, ref, cut := strings.Cut(strings.TrimSpace(string(line)), " ")
-		if cut && ref == name {
+		var line []byte
+		line, data, _ = bytes.Cut(data, []byte{'\n'})
+		shaB, ref, cut := bytes.Cut(bytes.TrimSpace(line), []byte{' '})
+		if cut && string(ref) == name {
+			sha := string(shaB)
 			return sha, isFullObjectName(sha), isFullObjectName(sha)
 		}
 	}
