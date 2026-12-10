@@ -6,6 +6,17 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.45.2] — 2026-12-10
+
+### Fixed
+
+- The `watch` daemon could still hold about two CPU cores after 0.45.1 on a
+  machine with many worktrees of one repo. Looking up a ref in `packed-refs`
+  copied the rest of the file once per line, so one lookup cost O(n²) bytes
+  (26 ms on a 190 KB file), and it runs for every sibling worktree of every
+  polled worktree when new commits land. It now reads the bytes in place
+  (0.21 ms on the same file). No wire or on-disk format change. (#343)
+
 ## [0.45.1] — 2026-12-10
 
 ### Fixed
