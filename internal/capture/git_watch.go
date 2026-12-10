@@ -525,7 +525,7 @@ func checkoutHeadSig(checkout string) (string, bool) {
 	if !ok || bytes.Contains(packed, []byte(" refs/replace/")) {
 		return "", false
 	}
-	r.packed = &packed
+	r.packed = func() ([]byte, bool) { return pollPackedRefs.read(r.common) }
 	_, sha, ok := r.head()
 	if !ok || sha == "" {
 		return "", false // unborn, or mid-update: no memo this time
