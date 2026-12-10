@@ -77,24 +77,32 @@ func TestLegacyLedgerReappearingKeepsNewerRoots(t *testing.T) {
 	}
 }
 
-// A reappearing old file never stops the store: a root whose own file doesn't
-// decode is rebuilt from the old copy, and a root whose path is unusable is
-// left to that root alone.
+// A reappearing old file is folded per root: a root whose own file doesn't
+// decode is rebuilt from the old copy. A root that can't be copied keeps the
+// old file, its only state, and the store waits until it can.
 func TestLegacyLedgerReappearingRepairsAndSkipsPerRoot(t *testing.T) {
 	t.Setenv("PROMPTSTER_STATE_DIR", t.TempDir())
 	advanceDurabilityCursor("z", "1") // the store's folder now exists
 	if err := os.WriteFile(durabilityStore.file("a"), []byte("{"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Mkdir(durabilityStore.file("b"), 0o700); err != nil {
+	blocker := durabilityStore.file("b") + ".tmp" // b's copy can't be written
+	if err := os.Mkdir(blocker, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	writeLegacy(t, "durability.json", `{"v":1,"roots":{},"cursors":{"a":"old-a","b":"old-b","c":"old-c"}}`)
 
-	if !durabilityStore.usable() {
-		t.Fatal("one unusable root stopped the whole store")
+	if durabilityStore.usable() {
+		t.Fatal("store usable while a root's only copy could not be written")
 	}
-	for key, want := range map[string]string{"a": "old-a", "c": "old-c", "z": "1"} {
+	mustStat(t, durabilityStore.legacyPath())
+	if err := os.Remove(blocker); err != nil {
+		t.Fatal(err)
+	}
+	if !durabilityStore.usable() {
+		t.Fatal("store still unusable once the root could be copied")
+	}
+	for key, want := range map[string]string{"a": "old-a", "b": "old-b", "c": "old-c", "z": "1"} {
 		if c, ok := durabilityCursor(key); !ok || c != want {
 			t.Fatalf("root %s = %q (ok=%v), want %q", key, c, ok, want)
 		}

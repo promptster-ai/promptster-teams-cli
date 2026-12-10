@@ -74,9 +74,8 @@ func (s rootStore[T]) usable() bool { return s.locked(func() {}) }
 // old file. Later, the old file can only reappear from an older binary still
 // running (a daemon not yet restarted after an upgrade): its roots that have no
 // file of their own are added, a root's own file, the newer state, is kept, and
-// one that doesn't decode is rebuilt from the old file's copy. That fold never
-// blocks the store: a root whose path is unusable (not a file) is left to that
-// root, whose own reads and writes fail there anyway.
+// one that doesn't decode is rebuilt from the old file's copy. A root that
+// can't be copied keeps the old file, and the store unusable, until it can.
 // An old file that doesn't decode is kept aside as <name>.unreadable, and the
 // store starts empty, as the single file's reader treated it.
 func (s rootStore[T]) foldLegacyUnlocked() bool {
@@ -117,10 +116,14 @@ func (s rootStore[T]) foldLegacyUnlocked() bool {
 			case err == nil && info.Mode().IsRegular() && s.decodes(key):
 				continue // the root's own, newer, file
 			case os.IsNotExist(err), err == nil && info.Mode().IsRegular():
-				_ = s.writeIn(s.folder(), key, led, nil) // missing, or undecodable: the old copy
+				// Missing, or undecodable: the old copy. If that copy can't be
+				// written, the old file is the root's only state, so it stays and
+				// the store waits (the watcher skips its poll) until it can.
+				if !s.writeIn(s.folder(), key, led, nil) {
+					return false
+				}
 			default:
-				// Something unusable at the root's path; that root can't be saved
-				// either way, and holding the old file would stop every other root.
+				return false // something unusable at the root's path: keep the old file
 			}
 		}
 	}
