@@ -1,10 +1,7 @@
 package capture
 
 import (
-	"encoding/json"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -250,96 +247,89 @@ func pruneSeedTombstones(led *durabilityLedger, rootKey string, aiPathKnown func
 	}
 }
 
-func durabilityLedgerPath() string {
-	return filepath.Join(state.StateDir(), "durability.json")
+// durabilityStore keeps the ledger as one file per root under durability/ (see
+// rootStore). The old single durability.json is folded in on first touch.
+var durabilityStore = rootStore[durabilityLedger]{
+	dir:    "durability",
+	legacy: "durability.json",
+	fresh: func() durabilityLedger {
+		return durabilityLedger{V: durabilityLedgerVersion, Roots: map[string]map[string][]durTrackedRange{}}
+	},
+	valid: func(led durabilityLedger) bool { return led.V == durabilityLedgerVersion && led.Roots != nil },
+	only: func(led durabilityLedger, key string) durabilityLedger {
+		out := durabilityLedger{V: durabilityLedgerVersion, Roots: map[string]map[string][]durTrackedRange{}}
+		mergeDurabilityRoot(&out, led, key)
+		return out
+	},
+	roots: func(led durabilityLedger) []string {
+		return rootKeysOf(func(add func(string)) {
+			for k := range led.Roots {
+				add(k)
+			}
+			for k := range led.Cursors {
+				add(k)
+			}
+			for k := range led.Inventoried {
+				add(k)
+			}
+			for k := range led.Seeded {
+				add(k)
+			}
+		})
+	},
+	merge: mergeDurabilityRoot,
 }
 
-// readDurabilityLedgerUnlocked reads the ledger WITHOUT taking the buffer lock —
-// the caller must already hold it. A missing or version-mismatched file yields
-// an empty ledger (never an error).
-func readDurabilityLedgerUnlocked() durabilityLedger {
-	led := durabilityLedger{V: durabilityLedgerVersion, Roots: map[string]map[string][]durTrackedRange{}}
-	path := durabilityLedgerPath()
-	info, err := os.Stat(path)
-	if err != nil {
-		return led
-	}
-	if cached, ok := durabilityLedgerCache.get(path, info); ok {
-		return cached
-	}
-	// #nosec G304 -- path is the fixed durability.json under the state dir, not user input.
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return led
-	}
-	var onDisk durabilityLedger
-	if json.Unmarshal(data, &onDisk) == nil && onDisk.V == durabilityLedgerVersion && onDisk.Roots != nil {
-		led = onDisk
-	}
-	// Cache against the stat taken BEFORE the read: if the file was replaced in
-	// between, this entry's inode no longer matches and the next read re-parses.
-	durabilityLedgerCache.put(path, info, led)
-	return led
-}
-
-// writeDurabilityLedgerUnlocked writes the ledger atomically (tmp + rename)
-// WITHOUT taking the buffer lock — the caller must already hold it. Best-effort:
-// I/O failure never blocks the caller.
-func writeDurabilityLedgerUnlocked(led durabilityLedger) {
-	led.V = durabilityLedgerVersion
-	data, err := json.Marshal(led)
-	if err != nil {
-		return
-	}
-	path := durabilityLedgerPath()
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		return
-	}
-	durabilityLedgerCache.putAfterWrite(path, led)
-}
-
-// loadDurabilityLedger reads the ledger under the buffer lock. For read-only
-// callers; a mutating caller MUST use mutateDurabilityLedger so its
-// read-modify-write is a single locked section.
-func loadDurabilityLedger() durabilityLedger {
-	var led durabilityLedger
-	_ = sign.WithBufferLock(durabilityLedgerPath()+".lock", func() error {
-		led = readDurabilityLedgerUnlocked()
-		return nil
-	})
-	return led
-}
-
-// peekDurabilityLedger runs a read-only fn on the ledger without copying it
-// (see ledgerCache.view): fn must not change or keep anything it reaches.
-func peekDurabilityLedger(fn func(led *durabilityLedger)) {
-	peekLedger(&durabilityLedgerCache, durabilityLedgerPath(), readDurabilityLedgerUnlocked, fn)
-}
-
-// mutateDurabilityLedger runs load -> fn -> save as ONE locked read-modify-write.
-// Separately locking the load and the save (as load+save above do) is not atomic
-// across processes: with several CLI sessions sharing the state dir, a range
-// update written between another writer's load and save is silently lost while
-// its cursor still advances past the commit — permanently omitting that AI range.
-// Every mutating durability path funnels through here so the whole RMW is atomic.
-func mutateDurabilityLedger(fn func(led *durabilityLedger)) {
-	_ = sign.WithBufferLock(durabilityLedgerPath()+".lock", func() error {
-		led := readDurabilityLedgerUnlocked()
-		fn(&led)
-		// Most polls change nothing (harvest and inventory run for every root on
-		// every poll). Skipping the rewrite saves the encode and the disk write,
-		// and keeps the cached parse valid.
-		if durabilityLedgerCache.matches(durabilityLedgerPath(), led) {
-			return nil
+// mergeDurabilityRoot copies key's entries (and only those) from src into dst.
+func mergeDurabilityRoot(dst *durabilityLedger, src durabilityLedger, key string) {
+	if files, ok := src.Roots[key]; ok {
+		if dst.Roots == nil {
+			dst.Roots = map[string]map[string][]durTrackedRange{}
 		}
-		writeDurabilityLedgerUnlocked(led)
-		return nil
-	})
+		dst.Roots[key] = files
+	}
+	if c, ok := src.Cursors[key]; ok {
+		if dst.Cursors == nil {
+			dst.Cursors = map[string]string{}
+		}
+		dst.Cursors[key] = c
+	}
+	if ts, ok := src.Inventoried[key]; ok {
+		if dst.Inventoried == nil {
+			dst.Inventoried = map[string]int64{}
+		}
+		dst.Inventoried[key] = ts
+	}
+	if marks, ok := src.Seeded[key]; ok {
+		if dst.Seeded == nil {
+			dst.Seeded = map[string]map[string]int64{}
+		}
+		dst.Seeded[key] = marks
+	}
 }
+
+// peekDurabilityRoot runs a read-only fn on one root's ledger.
+func peekDurabilityRoot(rootKey string, fn func(led *durabilityLedger)) {
+	durabilityStore.peek(rootKey, fn)
+}
+
+// mutateDurabilityRoot runs load -> fn -> save for one root as ONE locked
+// read-modify-write. Separately locking a load and a save is not atomic across
+// processes: with several CLI sessions sharing the state dir, a range update
+// written between another writer's load and save is silently lost while its
+// cursor still advances past the commit, permanently omitting that AI range.
+// Every mutating durability path funnels through here, and fn sees and may
+// change only rootKey's entries.
+func mutateDurabilityRoot(rootKey string, fn func(led *durabilityLedger)) {
+	durabilityStore.mutate(rootKey, fn)
+}
+
+// loadDurabilityLedger reads every root into one ledger. For tests and tooling.
+func loadDurabilityLedger() durabilityLedger { return durabilityStore.loadAll() }
+
+// mutateDurabilityLedger runs fn over every root at once. For tests and tooling;
+// product code mutates one root with mutateDurabilityRoot.
+func mutateDurabilityLedger(fn func(led *durabilityLedger)) { durabilityStore.mutateAll(fn) }
 
 // atoiDef parses s, returning def for an empty/invalid string. Used for the
 // optional hunk length groups (missing → single line).
@@ -722,7 +712,7 @@ func pollDurabilityCommit(root, rootKey string, session Session, sha string, now
 	}
 
 	var verdicts []event.Event
-	mutateDurabilityLedger(func(led *durabilityLedger) {
+	mutateDurabilityRoot(rootKey, func(led *durabilityLedger) {
 		// Advance the cursor to this commit in the SAME transaction as its range
 		// changes. A separate advance could crash in between, leaving the ranges
 		// applied but the cursor behind — reprocessing would then remap the commit
@@ -844,33 +834,8 @@ func harvestDurable(session Session, root, rootKey string, nowMs int64) []event.
 	aiPathKnown := func(path string) bool { _, ok := ledgerLookup(scope, marks, path); return ok }
 	writeStamp := func(path string) int64 { m, _ := ledgerLookup(scope, marks, path); return m.WriteMs }
 
-	// Nearly every root, on nearly every poll, has nothing matured and no
-	// tombstone to prune. Checking that on the ledger in place skips the
-	// mutate's copy-and-compare of the whole ledger, which per root per poll was
-	// the daemon's constant CPU. The mutate below re-decides under its own lock.
-	work := false
-	peekDurabilityLedger(func(led *durabilityLedger) {
-		for path := range led.Seeded[rootKey] {
-			if !aiPathKnown(path) {
-				work = true
-				return
-			}
-		}
-		for _, ranges := range led.Roots[rootKey] {
-			for _, r := range ranges {
-				if nowMs-r.BornTsMs >= durabilityWindowMs {
-					work = true
-					return
-				}
-			}
-		}
-	})
-	if !work {
-		return nil
-	}
-
 	var matured []harvested
-	mutateDurabilityLedger(func(led *durabilityLedger) {
+	mutateDurabilityRoot(rootKey, func(led *durabilityLedger) {
 		// Before the early return, deliberately: an emptied root is precisely the
 		// state whose tombstones nothing else would ever walk again.
 		pruneSeedTombstones(led, rootKey, aiPathKnown)
@@ -976,9 +941,8 @@ func inventoryLiving(session Session, root, rootKey string, nowMs int64) []event
 		living []durTrackedRange
 	}
 	var due []snapshot
-	// Only reads (the throttle stamp is written below, after delivery), so it
-	// peeks rather than copying and comparing the whole ledger.
-	peekDurabilityLedger(func(led *durabilityLedger) {
+	// Only reads: the throttle stamp is written below, after delivery.
+	peekDurabilityRoot(rootKey, func(led *durabilityLedger) {
 		last := led.Inventoried[rootKey]
 		// A zero/missing entry means "never inventoried" and always fires. A FUTURE
 		// entry means the host clock moved BACKWARDS (an NTP correction, a laptop
@@ -1060,7 +1024,7 @@ func inventoryLiving(session Session, root, rootKey string, nowMs int64) []event
 	if !delivered {
 		return verdicts
 	}
-	mutateDurabilityLedger(func(led *durabilityLedger) {
+	mutateDurabilityRoot(rootKey, func(led *durabilityLedger) {
 		if led.Inventoried == nil {
 			led.Inventoried = map[string]int64{}
 		}

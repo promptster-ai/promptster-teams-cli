@@ -904,7 +904,7 @@ func TestDurabilityLedgerVersionNotBumped(t *testing.T) {
 	}
 	// A pre-upgrade ledger (no `inventoried` key) must load its Roots intact.
 	old := `{"v":1,"roots":{"rk":{"ai.go":[{"start":1,"end":3,"lineageId":"L","bornTsMs":123}]}},"cursors":{"rk":"abc"}}`
-	if err := os.WriteFile(durabilityLedgerPath(), []byte(old), 0o600); err != nil {
+	if err := os.WriteFile(durabilityStore.legacyPath(), []byte(old), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	led := loadDurabilityLedger()

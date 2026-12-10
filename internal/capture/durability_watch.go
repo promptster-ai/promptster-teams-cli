@@ -172,7 +172,7 @@ func defaultTipSha(root, ref string) (string, bool) {
 // a root ("" when never seen).
 func durabilityCursor(rootKey string) string {
 	var cursor string
-	peekDurabilityLedger(func(led *durabilityLedger) { cursor = led.Cursors[rootKey] })
+	peekDurabilityRoot(rootKey, func(led *durabilityLedger) { cursor = led.Cursors[rootKey] })
 	return cursor
 }
 
@@ -180,7 +180,7 @@ func durabilityCursor(rootKey string) string {
 // single locked read-modify-write, preserving any tracked-range update written
 // by a concurrent session between this load and save.
 func advanceDurabilityCursor(rootKey, tip string) {
-	mutateDurabilityLedger(func(led *durabilityLedger) {
+	mutateDurabilityRoot(rootKey, func(led *durabilityLedger) {
 		if led.Cursors == nil {
 			led.Cursors = map[string]string{}
 		}

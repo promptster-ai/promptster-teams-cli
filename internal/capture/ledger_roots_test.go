@@ -1,0 +1,127 @@
+package capture
+
+import (
+	"os"
+	"path/filepath"
+	"reflect"
+	"testing"
+
+	"github.com/promptster-ai/promptster-teams-cli/internal/state"
+)
+
+func writeLegacy(t *testing.T, name, body string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(state.StateDir(), name), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func mustStat(t *testing.T, path string) os.FileInfo {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return info
+}
+
+// The single-file ledgers are split into one file per root on first touch, with
+// every field of every root kept, and the old file removed.
+func TestLegacyLedgersSplitPerRoot(t *testing.T) {
+	t.Setenv("PROMPTSTER_STATE_DIR", t.TempDir())
+	writeLegacy(t, "durability.json", `{"v":1,
+		"roots":{"a":{"x.go":[{"start":1,"end":3,"lineageId":"L","bornTsMs":5}]},"b":{}},
+		"cursors":{"a":"sha-a","c":"sha-c"},"inventoried":{"a":7},"seeded":{"b":{"y.go":9}}}`)
+	writeLegacy(t, "rework.json", `{"v":1,"roots":{"a":{}},"seeded":{"d":{"z.go":1}},
+		"branches":{"a":"feat/a"},"adopting":{"a":true}}`)
+
+	if c := durabilityCursor("c"); c != "sha-c" {
+		t.Fatalf("cursor c = %q after split", c)
+	}
+	if !reworkLedgerHasRoot("a") || !reworkLedgerHasRoot("d") {
+		t.Fatal("rework roots lost in the split")
+	}
+	for _, name := range []string{"durability.json", "rework.json"} {
+		if _, err := os.Stat(filepath.Join(state.StateDir(), name)); !os.IsNotExist(err) {
+			t.Fatalf("%s left behind after the split", name)
+		}
+	}
+	for _, key := range []string{"a", "b", "c"} {
+		mustStat(t, durabilityStore.file(key))
+	}
+
+	led := loadDurabilityLedger()
+	if got := led.Roots["a"]["x.go"]; len(got) != 1 || got[0].BornTsMs != 5 {
+		t.Fatalf("root a's spans: %+v", got)
+	}
+	if _, ok := led.Roots["b"]; !ok || led.Seeded["b"]["y.go"] != 9 || led.Inventoried["a"] != 7 {
+		t.Fatalf("fields lost in the split: %+v", led)
+	}
+	rw := loadReworkLedger()
+	if rw.Branches["a"] != "feat/a" || !rw.Adopting["a"] || rw.Seeded["d"]["z.go"] != 1 {
+		t.Fatalf("rework fields lost in the split: %+v", rw)
+	}
+}
+
+// A legacy file written again by an older binary still running adds the roots
+// it alone has, and never overwrites a root's own newer file.
+func TestLegacyLedgerReappearingKeepsNewerRoots(t *testing.T) {
+	t.Setenv("PROMPTSTER_STATE_DIR", t.TempDir())
+	advanceDurabilityCursor("a", "new")
+	writeLegacy(t, "durability.json", `{"v":1,"roots":{},"cursors":{"a":"old","e":"sha-e"}}`)
+	if c := durabilityCursor("a"); c != "new" {
+		t.Fatalf("root a = %q: the legacy file overwrote a newer root", c)
+	}
+	if c := durabilityCursor("e"); c != "sha-e" {
+		t.Fatalf("root e = %q: a root only the legacy file has was dropped", c)
+	}
+}
+
+// A root's update touches only that root's file, a no-op skips the write, and a
+// root with nothing left loses its file.
+func TestPerRootWritesStayInTheirRoot(t *testing.T) {
+	t.Setenv("PROMPTSTER_STATE_DIR", t.TempDir())
+	advanceDurabilityCursor("a", "1")
+	advanceDurabilityCursor("b", "1")
+	a0, b0 := mustStat(t, durabilityStore.file("a")), mustStat(t, durabilityStore.file("b"))
+
+	advanceDurabilityCursor("a", "1") // same value
+	if !os.SameFile(a0, mustStat(t, durabilityStore.file("a"))) {
+		t.Fatal("a no-op update rewrote the root's file")
+	}
+	advanceDurabilityCursor("a", "2")
+	if os.SameFile(a0, mustStat(t, durabilityStore.file("a"))) {
+		t.Fatal("a real update did not write the root's file")
+	}
+	if !os.SameFile(b0, mustStat(t, durabilityStore.file("b"))) {
+		t.Fatal("an update to root a rewrote root b's file")
+	}
+
+	mutateDurabilityRoot("a", func(led *durabilityLedger) { delete(led.Cursors, "a") })
+	if _, err := os.Stat(durabilityStore.file("a")); !os.IsNotExist(err) {
+		t.Fatal("an emptied root kept its file")
+	}
+
+	// A root present with no spans still counts (reworkLedgerHasRoot reads presence).
+	mutateReworkRoot("r", func(led *reworkLedger) { led.Roots["r"] = map[string][]durTrackedRange{} })
+	if !reworkLedgerHasRoot("r") {
+		t.Fatal("a present-but-empty rework root was dropped")
+	}
+}
+
+// mutateAll, used by tests and tooling, saves every root it changed and drops
+// the ones it removed; a key that can't be a file name is never written.
+func TestMutateAllRoundTrips(t *testing.T) {
+	t.Setenv("PROMPTSTER_STATE_DIR", t.TempDir())
+	mutateDurabilityLedger(func(led *durabilityLedger) {
+		led.Cursors = map[string]string{"a": "1", "b": "2", "../escape": "x"}
+	})
+	mutateDurabilityLedger(func(led *durabilityLedger) { delete(led.Cursors, "b") })
+	got := loadDurabilityLedger().Cursors
+	if !reflect.DeepEqual(got, map[string]string{"a": "1"}) {
+		t.Fatalf("cursors after mutateAll: %v", got)
+	}
+	if _, err := os.Stat(filepath.Join(state.StateDir(), "escape.json")); !os.IsNotExist(err) {
+		t.Fatal("a path-like root key was written outside the store")
+	}
+}
