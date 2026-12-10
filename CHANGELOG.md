@@ -6,6 +6,19 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.45.1] — 2026-12-10
+
+### Fixed
+
+- The `watch` daemon no longer holds about two CPU cores all the time. On every
+  60-second git poll it deep-copied the whole durability ledger (11 MB on a busy
+  machine) and compared it against itself several times for each polled repo,
+  and copied the rework ledger twice more, about 57 s of CPU per poll at ~380
+  repos. Read-only checks now read the cached ledger in place, and the harvest
+  takes its locked update only when a span matured or a tombstone is stale:
+  about 0.8 s per poll on the same state. No wire or on-disk format change.
+  (#340)
+
 ## [0.45.0] — 2026-11-24
 
 0.44.0 was prepared but never tagged; 0.45.0 is the first release that ships
