@@ -511,6 +511,64 @@ func (m *heldMemoT) store(checkout, headSig string, asked []string, read map[str
 // moving (a shallow clone, grafts, replace refs); the caller then asks git
 // without the memo.
 func checkoutHeadSig(checkout string) (string, bool) {
+	if sig, ok, hit := pollHeadSigs.get(checkout); hit {
+		return sig, ok
+	}
+	sig, ok := readCheckoutHeadSig(checkout)
+	pollHeadSigs.put(checkout, sig, ok)
+	return sig, ok
+}
+
+// pollHeadSigs remembers each checkout's HEAD signature for ONE git-watch poll.
+//
+// Every worktree of a repo is polled as its own root, and each root with new
+// commits asks every sibling for its HEAD (newSiblingLineage). With 287
+// worktrees of one repo that was 287 x 286 reads of the same HEADs and the same
+// packed-refs on every commit to main. Within a poll they are read once each:
+// the poll already treats the repository as one snapshot, so a HEAD that moves
+// mid-poll is seen on the next poll, as it would be had it moved just after.
+// Outside a poll (tests, other callers) nothing is remembered.
+var pollHeadSigs headSigMemo
+
+type headSigMemo struct {
+	mu sync.Mutex
+	m  map[string]headSig // nil outside a poll
+}
+
+type headSig struct {
+	sig string
+	ok  bool
+}
+
+// begin starts remembering for one poll and returns the call that ends it.
+func (h *headSigMemo) begin() func() {
+	h.mu.Lock()
+	h.m = map[string]headSig{}
+	h.mu.Unlock()
+	return func() {
+		h.mu.Lock()
+		h.m = nil
+		h.mu.Unlock()
+	}
+}
+
+func (h *headSigMemo) get(checkout string) (sig string, ok, hit bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	e, hit := h.m[checkout]
+	return e.sig, e.ok, hit
+}
+
+func (h *headSigMemo) put(checkout, sig string, ok bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.m != nil {
+		h.m[checkout] = headSig{sig: sig, ok: ok}
+	}
+}
+
+// readCheckoutHeadSig is checkoutHeadSig read from the files now.
+func readCheckoutHeadSig(checkout string) (string, bool) {
 	r, ok := openFileRefs(checkout)
 	if !ok {
 		return "", false
@@ -1683,6 +1741,7 @@ func pollGitWatch(roots []string, originSession ...Session) (map[string][]string
 // needs to run its one `git show` per commit.
 func pollGitWatchWorkspace(session Session) {
 	nowMs := time.Now().UnixMilli() // one clock read, threaded to every pass
+	defer pollHeadSigs.begin()()
 
 	// The poll set is three sources unioned and deduped:
 	//   1. workspace roots (workspace + its worktrees) — the explicit case;
