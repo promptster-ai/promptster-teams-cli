@@ -283,6 +283,12 @@ func loadReworkLedger() reworkLedger {
 	return led
 }
 
+// peekReworkLedger runs a read-only fn on the ledger without copying it (see
+// ledgerCache.view): fn must not change or keep anything it reaches.
+func peekReworkLedger(fn func(led *reworkLedger)) {
+	peekLedger(&reworkLedgerCache, reworkLedgerPath(), readReworkLedgerUnlocked, fn)
+}
+
 // mutateReworkLedger runs load -> fn -> save as ONE locked read-modify-write, so
 // concurrent CLI sessions sharing the state dir cannot lose updates (same
 // rationale as mutateDurabilityLedger).
@@ -348,7 +354,9 @@ func dropReworkRoot(led *reworkLedger, rootKey string) {
 // A strictly newer per-path AI write still re-authorizes seeding, which is what
 // keeps a branch the agent keeps working on from going quiet for good.
 func releaseReworkSpans(session Session, root, rootKey string) {
-	if len(loadReworkLedger().Roots[rootKey]) == 0 {
+	tracked := 0
+	peekReworkLedger(func(led *reworkLedger) { tracked = len(led.Roots[rootKey]) })
+	if tracked == 0 {
 		return // nothing tracked — no lock, and no evidence spent on a no-op
 	}
 	// Resolved BEFORE the ledger lock, matching foldReworkCommit: the ai-paths
@@ -389,18 +397,15 @@ func clearReworkLedger(rootKey string) {
 // so a Roots-only check would leave them stranded and permanently block seeding
 // on the next branch.
 func reworkLedgerHasRoot(rootKey string) bool {
-	led := loadReworkLedger()
-	if _, ok := led.Roots[rootKey]; ok {
-		return true
-	}
-	if _, ok := led.Seeded[rootKey]; ok {
-		return true
-	}
-	if _, ok := led.Adopting[rootKey]; ok {
-		return true
-	}
-	_, ok := led.Branches[rootKey]
-	return ok
+	has := false
+	peekReworkLedger(func(led *reworkLedger) {
+		_, inRoots := led.Roots[rootKey]
+		_, inSeeded := led.Seeded[rootKey]
+		_, inAdopting := led.Adopting[rootKey]
+		_, inBranches := led.Branches[rootKey]
+		has = inRoots || inSeeded || inAdopting || inBranches
+	})
+	return has
 }
 
 // reworkLedgerBranchState returns the branch a root's rework state describes and
@@ -408,8 +413,10 @@ func reworkLedgerHasRoot(rootKey string) bool {
 // poll loop needs both together on every pre-merge root and reading them
 // separately would double the locked reads per poll.
 func reworkLedgerBranchState(rootKey string) (branch string, adopting bool) {
-	led := loadReworkLedger()
-	return led.Branches[rootKey], led.Adopting[rootKey]
+	peekReworkLedger(func(led *reworkLedger) {
+		branch, adopting = led.Branches[rootKey], led.Adopting[rootKey]
+	})
+	return branch, adopting
 }
 
 // finishReworkAdoption clears the replay marker, which is what returns the root

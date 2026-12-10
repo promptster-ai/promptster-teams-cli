@@ -6,6 +6,8 @@ import (
 	"reflect"
 	"slices"
 	"sync"
+
+	"github.com/promptster-ai/promptster-teams-cli/internal/sign"
 )
 
 // ledgerCache keeps the last parse of a JSON ledger file so the daemon does not
@@ -60,6 +62,36 @@ func (c *ledgerCache[T]) matches(path string, val T) bool {
 		return false
 	}
 	return reflect.DeepEqual(c.val, val)
+}
+
+// view runs fn on the cached value IN PLACE, without the deep copy get makes,
+// when the cache still matches info; it reports whether it did. fn must only
+// read, and must not keep any map or slice it reaches. The daemon reads these
+// ledgers once or more per root on every poll; a deep copy of a multi-megabyte
+// ledger per read was most of its CPU (2 cores, constantly, at ~380 roots).
+func (c *ledgerCache[T]) view(path string, info os.FileInfo, fn func(*T)) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.info == nil || c.path != path || !os.SameFile(c.info, info) ||
+		c.info.Size() != info.Size() || !c.info.ModTime().Equal(info.ModTime()) {
+		return false
+	}
+	fn(&c.val)
+	return true
+}
+
+// peekLedger runs a read-only fn on the ledger at path under its buffer lock:
+// in place from the cache when it is current, else on a fresh read (which
+// refills the cache). The fn rules are view's.
+func peekLedger[T any](cache *ledgerCache[T], path string, read func() T, fn func(*T)) {
+	_ = sign.WithBufferLock(path+".lock", func() error {
+		if info, err := os.Stat(path); err == nil && cache.view(path, info, fn) {
+			return nil
+		}
+		led := read()
+		fn(&led)
+		return nil
+	})
 }
 
 // putAfterWrite records what was just renamed into place at path.

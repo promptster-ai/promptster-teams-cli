@@ -171,7 +171,9 @@ func defaultTipSha(root, ref string) (string, bool) {
 // durabilityCursor returns the last default-branch tip durability processed for
 // a root ("" when never seen).
 func durabilityCursor(rootKey string) string {
-	return loadDurabilityLedger().Cursors[rootKey]
+	var cursor string
+	peekDurabilityLedger(func(led *durabilityLedger) { cursor = led.Cursors[rootKey] })
+	return cursor
 }
 
 // advanceDurabilityCursor persists the default-branch cursor for a root as a
