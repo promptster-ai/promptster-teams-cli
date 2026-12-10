@@ -35,7 +35,7 @@ func TestLegacyLedgersSplitPerRoot(t *testing.T) {
 	writeLegacy(t, "rework.json", `{"v":1,"roots":{"a":{}},"seeded":{"d":{"z.go":1}},
 		"branches":{"a":"feat/a"},"adopting":{"a":true}}`)
 
-	if c := durabilityCursor("c"); c != "sha-c" {
+	if c, _ := durabilityCursor("c"); c != "sha-c" {
 		t.Fatalf("cursor c = %q after split", c)
 	}
 	if !reworkLedgerHasRoot("a") || !reworkLedgerHasRoot("d") {
@@ -69,11 +69,38 @@ func TestLegacyLedgerReappearingKeepsNewerRoots(t *testing.T) {
 	t.Setenv("PROMPTSTER_STATE_DIR", t.TempDir())
 	advanceDurabilityCursor("a", "new")
 	writeLegacy(t, "durability.json", `{"v":1,"roots":{},"cursors":{"a":"old","e":"sha-e"}}`)
-	if c := durabilityCursor("a"); c != "new" {
+	if c, _ := durabilityCursor("a"); c != "new" {
 		t.Fatalf("root a = %q: the legacy file overwrote a newer root", c)
 	}
-	if c := durabilityCursor("e"); c != "sha-e" {
+	if c, _ := durabilityCursor("e"); c != "sha-e" {
 		t.Fatalf("root e = %q: a root only the legacy file has was dropped", c)
+	}
+}
+
+// A reappearing old file never stops the store: a root whose own file doesn't
+// decode is rebuilt from the old copy, and a root whose path is unusable is
+// left to that root alone.
+func TestLegacyLedgerReappearingRepairsAndSkipsPerRoot(t *testing.T) {
+	t.Setenv("PROMPTSTER_STATE_DIR", t.TempDir())
+	advanceDurabilityCursor("z", "1") // the store's folder now exists
+	if err := os.WriteFile(durabilityStore.file("a"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(durabilityStore.file("b"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeLegacy(t, "durability.json", `{"v":1,"roots":{},"cursors":{"a":"old-a","b":"old-b","c":"old-c"}}`)
+
+	if !durabilityStore.usable() {
+		t.Fatal("one unusable root stopped the whole store")
+	}
+	for key, want := range map[string]string{"a": "old-a", "c": "old-c", "z": "1"} {
+		if c, ok := durabilityCursor(key); !ok || c != want {
+			t.Fatalf("root %s = %q (ok=%v), want %q", key, c, ok, want)
+		}
+	}
+	if _, err := os.Stat(durabilityStore.legacyPath()); !os.IsNotExist(err) {
+		t.Fatal("old file left after folding")
 	}
 }
 
@@ -138,8 +165,11 @@ func TestLegacySplitKeepsFileWhenAWriteFails(t *testing.T) {
 	}
 	// Until the split succeeds the store neither reads nor writes: no root reads
 	// as empty-and-baselined, and nothing is written over the old file's state.
-	if c := durabilityCursor("a"); c != "" {
-		t.Fatalf("store read %q while the split was blocked", c)
+	if c, ok := durabilityCursor("a"); ok || c != "" {
+		t.Fatalf("store read %q (ok=%v) while the split was blocked", c, ok)
+	}
+	if durabilityStore.usable() {
+		t.Fatal("store reported usable while the split was blocked")
 	}
 	advanceDurabilityCursor("a", "would-overwrite")
 	mustStat(t, filepath.Join(dir, "durability.json"))
@@ -147,7 +177,7 @@ func TestLegacySplitKeepsFileWhenAWriteFails(t *testing.T) {
 	if err := os.Remove(filepath.Join(dir, "durability")); err != nil {
 		t.Fatal(err)
 	}
-	if c := durabilityCursor("a"); c != "sha-a" {
+	if c, _ := durabilityCursor("a"); c != "sha-a" {
 		t.Fatalf("cursor after the retried split = %q", c)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "durability.json")); !os.IsNotExist(err) {

@@ -1682,6 +1682,14 @@ func pollGitWatch(roots []string, originSession ...Session) (map[string][]string
 // we re-derive that key per root to recover the ROOT PATH the attribution engine
 // needs to run its one `git show` per commit.
 func pollGitWatchWorkspace(session Session) {
+	// A poll saves every root's HEAD cursor before attribution and its rework and
+	// durability work. While either ledger store can't be used (its one-time
+	// split from the old single file failed), that work would be skipped for
+	// commits the cursor already acknowledged, so the whole poll waits instead.
+	if !reworkStore.usable() || !durabilityStore.usable() {
+		state.HookDebugf("git-watch: ledger store unusable; skipping this poll")
+		return
+	}
 	nowMs := time.Now().UnixMilli() // one clock read, threaded to every pass
 
 	// The poll set is three sources unioned and deduped:

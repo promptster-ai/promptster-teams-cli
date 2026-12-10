@@ -308,9 +308,10 @@ func mergeDurabilityRoot(dst *durabilityLedger, src durabilityLedger, key string
 	}
 }
 
-// peekDurabilityRoot runs a read-only fn on one root's ledger.
-func peekDurabilityRoot(rootKey string, fn func(led *durabilityLedger)) {
-	durabilityStore.peek(rootKey, fn)
+// peekDurabilityRoot runs a read-only fn on one root's ledger, and reports
+// whether the store could be read.
+func peekDurabilityRoot(rootKey string, fn func(led *durabilityLedger)) bool {
+	return durabilityStore.peek(rootKey, fn)
 }
 
 // mutateDurabilityRoot runs load -> fn -> save for one root as ONE locked

@@ -47,16 +47,24 @@ func (s rootStore[T]) legacyPath() string { return filepath.Join(state.StateDir(
 // ledger used, so an older binary's writer and this one exclude each other.
 // While the old single file can't be split (see foldLegacyUnlocked) fn does not
 // run at all: the store neither reads nor writes, so nothing reads a root as
-// empty and nothing writes over what the old file still holds. Callers already
-// treat a ledger they can't use as "nothing to do"; the next touch retries.
-func (s rootStore[T]) locked(fn func()) {
+// empty and nothing writes over what the old file still holds. It reports
+// whether fn ran, so a caller can tell "store unusable" from "root empty".
+func (s rootStore[T]) locked(fn func()) bool {
+	ran := false
 	_ = sign.WithBufferLock(s.legacyPath()+".lock", func() error {
 		if s.foldLegacyUnlocked() {
 			fn()
+			ran = true
 		}
 		return nil
 	})
+	return ran
 }
+
+// usable reports whether the store can be read and written now. The watcher
+// checks it before a poll, so a poll never acknowledges commits (advances a
+// cursor) whose ledger work this store would have to skip.
+func (s rootStore[T]) usable() bool { return s.locked(func() {}) }
 
 // foldLegacyUnlocked moves the old single file into per-root files, all or
 // nothing, and reports whether the store is usable.
@@ -65,7 +73,10 @@ func (s rootStore[T]) locked(fn func()) {
 // into place in one step; any failure removes the staging folder and keeps the
 // old file. Later, the old file can only reappear from an older binary still
 // running (a daemon not yet restarted after an upgrade): its roots that have no
-// file of their own are added, and a root's own file, the newer state, is kept.
+// file of their own are added, a root's own file, the newer state, is kept, and
+// one that doesn't decode is rebuilt from the old file's copy. That fold never
+// blocks the store: a root whose path is unusable (not a file) is left to that
+// root, whose own reads and writes fail there anyway.
 // An old file that doesn't decode is kept aside as <name>.unreadable, and the
 // store starts empty, as the single file's reader treated it.
 func (s rootStore[T]) foldLegacyUnlocked() bool {
@@ -82,7 +93,9 @@ func (s rootStore[T]) foldLegacyUnlocked() bool {
 	if json.Unmarshal(data, &led) != nil || !s.valid(led) {
 		return os.Rename(path, path+".unreadable") == nil
 	}
-	if _, err := os.Stat(s.folder()); os.IsNotExist(err) {
+	if info, err := os.Stat(s.folder()); err == nil && !info.IsDir() {
+		return false // the store's folder is taken by something else: keep the old file
+	} else if os.IsNotExist(err) {
 		staging := s.folder() + ".split"
 		_ = os.RemoveAll(staging)
 		for _, key := range s.roots(led) {
@@ -101,18 +114,28 @@ func (s rootStore[T]) foldLegacyUnlocked() bool {
 		for _, key := range s.roots(led) {
 			info, err := os.Stat(s.file(key))
 			switch {
-			case err == nil && info.Mode().IsRegular():
+			case err == nil && info.Mode().IsRegular() && s.decodes(key):
 				continue // the root's own, newer, file
-			case os.IsNotExist(err):
-				if !s.writeIn(s.folder(), key, led, nil) {
-					return false
-				}
+			case os.IsNotExist(err), err == nil && info.Mode().IsRegular():
+				_ = s.writeIn(s.folder(), key, led, nil) // missing, or undecodable: the old copy
 			default:
-				return false // something unusable at the root's path: keep the old file
+				// Something unusable at the root's path; that root can't be saved
+				// either way, and holding the old file would stop every other root.
 			}
 		}
 	}
 	return os.Remove(path) == nil
+}
+
+// decodes reports whether a root's own file holds a ledger this binary reads.
+func (s rootStore[T]) decodes(key string) bool {
+	if !rootFileKey.MatchString(key) {
+		return true
+	}
+	// #nosec G304 -- key is checked against rootFileKey above.
+	data, err := os.ReadFile(s.file(key))
+	var led T
+	return err == nil && json.Unmarshal(data, &led) == nil && s.valid(led)
 }
 
 // readUnlocked returns a root's ledger and the bytes it was read from. A
@@ -177,9 +200,9 @@ func (s rootStore[T]) writeIn(dir, key string, led T, prev []byte) bool {
 	return true
 }
 
-// peek runs a read-only fn on one root's ledger.
-func (s rootStore[T]) peek(key string, fn func(*T)) {
-	s.locked(func() {
+// peek runs a read-only fn on one root's ledger, and reports whether it ran.
+func (s rootStore[T]) peek(key string, fn func(*T)) bool {
+	return s.locked(func() {
 		led, _ := s.readUnlocked(key)
 		fn(&led)
 	})

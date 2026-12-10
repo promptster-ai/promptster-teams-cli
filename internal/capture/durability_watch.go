@@ -169,11 +169,11 @@ func defaultTipSha(root, ref string) (string, bool) {
 }
 
 // durabilityCursor returns the last default-branch tip durability processed for
-// a root ("" when never seen).
-func durabilityCursor(rootKey string) string {
-	var cursor string
-	peekDurabilityRoot(rootKey, func(led *durabilityLedger) { cursor = led.Cursors[rootKey] })
-	return cursor
+// a root ("" when never seen). ok is false when the ledger can't be read, which
+// must not pass for "never seen": that would baseline over the real cursor.
+func durabilityCursor(rootKey string) (cursor string, ok bool) {
+	ok = peekDurabilityRoot(rootKey, func(led *durabilityLedger) { cursor = led.Cursors[rootKey] })
+	return cursor, ok
 }
 
 // advanceDurabilityCursor persists the default-branch cursor for a root as a
@@ -205,7 +205,10 @@ func pollDurability(session Session, roots []string, nowMs int64) {
 		if !ok {
 			continue
 		}
-		lastSeen := durabilityCursor(rootKey)
+		lastSeen, ok := durabilityCursor(rootKey)
+		if !ok {
+			continue // ledger unusable this poll; keep everything for the next
+		}
 		switch {
 		case lastSeen == "":
 			advanceDurabilityCursor(rootKey, tip) // baseline only

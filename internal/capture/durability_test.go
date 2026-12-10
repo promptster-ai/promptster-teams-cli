@@ -454,7 +454,7 @@ func TestDurabilityCommitAdvancesCursorAtomically(t *testing.T) {
 	git("commit", "-m", "ai adds ai.go")
 	aiSha := gitOut("rev-parse", "HEAD")
 	pollDurabilityCommit(ws, key, sess, aiSha, t0, siblingLineage{})
-	if got := durabilityCursor(key); got != aiSha {
+	if got, _ := durabilityCursor(key); got != aiSha {
 		t.Fatalf("cursor after AI commit = %q, want %q (advanced atomically with ranges)", got, aiSha)
 	}
 
@@ -463,7 +463,7 @@ func TestDurabilityCommitAdvancesCursorAtomically(t *testing.T) {
 	git("commit", "--allow-empty", "-m", "empty")
 	emptySha := gitOut("rev-parse", "HEAD")
 	pollDurabilityCommit(ws, key, sess, emptySha, t0+dayMs, siblingLineage{})
-	if got := durabilityCursor(key); got != emptySha {
+	if got, _ := durabilityCursor(key); got != emptySha {
 		t.Errorf("cursor after empty commit = %q, want %q (zero-hunk commit must advance)", got, emptySha)
 	}
 }
