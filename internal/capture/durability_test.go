@@ -454,7 +454,7 @@ func TestDurabilityCommitAdvancesCursorAtomically(t *testing.T) {
 	git("commit", "-m", "ai adds ai.go")
 	aiSha := gitOut("rev-parse", "HEAD")
 	pollDurabilityCommit(ws, key, sess, aiSha, t0, siblingLineage{})
-	if got := durabilityCursor(key); got != aiSha {
+	if got, _ := durabilityCursor(key); got != aiSha {
 		t.Fatalf("cursor after AI commit = %q, want %q (advanced atomically with ranges)", got, aiSha)
 	}
 
@@ -463,7 +463,7 @@ func TestDurabilityCommitAdvancesCursorAtomically(t *testing.T) {
 	git("commit", "--allow-empty", "-m", "empty")
 	emptySha := gitOut("rev-parse", "HEAD")
 	pollDurabilityCommit(ws, key, sess, emptySha, t0+dayMs, siblingLineage{})
-	if got := durabilityCursor(key); got != emptySha {
+	if got, _ := durabilityCursor(key); got != emptySha {
 		t.Errorf("cursor after empty commit = %q, want %q (zero-hunk commit must advance)", got, emptySha)
 	}
 }
@@ -904,7 +904,7 @@ func TestDurabilityLedgerVersionNotBumped(t *testing.T) {
 	}
 	// A pre-upgrade ledger (no `inventoried` key) must load its Roots intact.
 	old := `{"v":1,"roots":{"rk":{"ai.go":[{"start":1,"end":3,"lineageId":"L","bornTsMs":123}]}},"cursors":{"rk":"abc"}}`
-	if err := os.WriteFile(durabilityLedgerPath(), []byte(old), 0o600); err != nil {
+	if err := os.WriteFile(durabilityStore.legacyPath(), []byte(old), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	led := loadDurabilityLedger()

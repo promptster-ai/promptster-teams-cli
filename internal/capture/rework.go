@@ -1,10 +1,6 @@
 package capture
 
 import (
-	"encoding/json"
-	"os"
-	"path/filepath"
-
 	"github.com/promptster-ai/promptster-teams-cli/internal/event"
 	"github.com/promptster-ai/promptster-teams-cli/internal/outbox"
 	"github.com/promptster-ai/promptster-teams-cli/internal/sign"
@@ -222,87 +218,78 @@ func (e reworkSeedEvidence) writeStampFor(path string) int64 {
 	return max(m.WriteMs, e.seedStampFor(path))
 }
 
-func reworkLedgerPath() string {
-	return filepath.Join(state.StateDir(), "rework.json")
+// reworkStore keeps the ledger as one file per root under rework/ (see
+// rootStore). The old single rework.json is folded in on first touch.
+var reworkStore = rootStore[reworkLedger]{
+	dir:    "rework",
+	legacy: "rework.json",
+	fresh: func() reworkLedger {
+		return reworkLedger{V: reworkLedgerVersion, Roots: map[string]map[string][]durTrackedRange{}}
+	},
+	valid: func(led reworkLedger) bool { return led.V == reworkLedgerVersion && led.Roots != nil },
+	only: func(led reworkLedger, key string) reworkLedger {
+		out := reworkLedger{V: reworkLedgerVersion, Roots: map[string]map[string][]durTrackedRange{}}
+		mergeReworkRoot(&out, led, key)
+		return out
+	},
+	roots: func(led reworkLedger) []string {
+		return rootKeysOf(func(add func(string)) {
+			for k := range led.Roots {
+				add(k)
+			}
+			for k := range led.Seeded {
+				add(k)
+			}
+			for k := range led.Branches {
+				add(k)
+			}
+			for k := range led.Adopting {
+				add(k)
+			}
+		})
+	},
+	merge: mergeReworkRoot,
 }
 
-// readReworkLedgerUnlocked reads the ledger WITHOUT the buffer lock — the caller
-// must hold it. A missing/version-mismatched file yields an empty ledger.
-func readReworkLedgerUnlocked() reworkLedger {
-	led := reworkLedger{V: reworkLedgerVersion, Roots: map[string]map[string][]durTrackedRange{}}
-	path := reworkLedgerPath()
-	info, err := os.Stat(path)
-	if err != nil {
-		return led
-	}
-	if cached, ok := reworkLedgerCache.get(path, info); ok {
-		return cached
-	}
-	// #nosec G304 -- path is the fixed rework.json under the state dir, not user input.
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return led
-	}
-	var onDisk reworkLedger
-	if json.Unmarshal(data, &onDisk) == nil && onDisk.V == reworkLedgerVersion && onDisk.Roots != nil {
-		led = onDisk
-	}
-	// Stat taken BEFORE the read: a replace in between leaves a stale inode here,
-	// so the next read re-parses. See ledgerCache.
-	reworkLedgerCache.put(path, info, led)
-	return led
-}
-
-// writeReworkLedgerUnlocked writes atomically (tmp + rename) WITHOUT the buffer
-// lock — the caller must hold it. Best-effort: I/O failure never blocks.
-func writeReworkLedgerUnlocked(led reworkLedger) {
-	led.V = reworkLedgerVersion
-	data, err := json.Marshal(led)
-	if err != nil {
-		return
-	}
-	path := reworkLedgerPath()
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		return
-	}
-	reworkLedgerCache.putAfterWrite(path, led)
-}
-
-// loadReworkLedger reads the ledger under the buffer lock. For read-only callers;
-// a mutating caller MUST use mutateReworkLedger.
-func loadReworkLedger() reworkLedger {
-	var led reworkLedger
-	_ = sign.WithBufferLock(reworkLedgerPath()+".lock", func() error {
-		led = readReworkLedgerUnlocked()
-		return nil
-	})
-	return led
-}
-
-// peekReworkLedger runs a read-only fn on the ledger without copying it (see
-// ledgerCache.view): fn must not change or keep anything it reaches.
-func peekReworkLedger(fn func(led *reworkLedger)) {
-	peekLedger(&reworkLedgerCache, reworkLedgerPath(), readReworkLedgerUnlocked, fn)
-}
-
-// mutateReworkLedger runs load -> fn -> save as ONE locked read-modify-write, so
-// concurrent CLI sessions sharing the state dir cannot lose updates (same
-// rationale as mutateDurabilityLedger).
-func mutateReworkLedger(fn func(led *reworkLedger)) {
-	_ = sign.WithBufferLock(reworkLedgerPath()+".lock", func() error {
-		led := readReworkLedgerUnlocked()
-		fn(&led)
-		if reworkLedgerCache.matches(reworkLedgerPath(), led) {
-			return nil // nothing changed: skip the encode + rewrite, keep the cache valid
+// mergeReworkRoot copies key's entries (and only those) from src into dst.
+func mergeReworkRoot(dst *reworkLedger, src reworkLedger, key string) {
+	if files, ok := src.Roots[key]; ok {
+		if dst.Roots == nil {
+			dst.Roots = map[string]map[string][]durTrackedRange{}
 		}
-		writeReworkLedgerUnlocked(led)
-		return nil
-	})
+		dst.Roots[key] = files
+	}
+	if marks, ok := src.Seeded[key]; ok {
+		if dst.Seeded == nil {
+			dst.Seeded = map[string]map[string]int64{}
+		}
+		dst.Seeded[key] = marks
+	}
+	if b, ok := src.Branches[key]; ok {
+		if dst.Branches == nil {
+			dst.Branches = map[string]string{}
+		}
+		dst.Branches[key] = b
+	}
+	if a, ok := src.Adopting[key]; ok {
+		if dst.Adopting == nil {
+			dst.Adopting = map[string]bool{}
+		}
+		dst.Adopting[key] = a
+	}
 }
+
+// peekReworkRoot runs a read-only fn on one root's ledger.
+func peekReworkRoot(rootKey string, fn func(led *reworkLedger)) { reworkStore.peek(rootKey, fn) }
+
+// mutateReworkRoot runs load -> fn -> save for one root as ONE locked
+// read-modify-write, so concurrent CLI sessions sharing the state dir cannot
+// lose updates (same rationale as mutateDurabilityRoot). fn sees and may change
+// only rootKey's entries.
+func mutateReworkRoot(rootKey string, fn func(led *reworkLedger)) { reworkStore.mutate(rootKey, fn) }
+
+// loadReworkLedger reads every root into one ledger. For tests and tooling.
+func loadReworkLedger() reworkLedger { return reworkStore.loadAll() }
 
 // dropReworkRoot removes every trace of a root from an already-open ledger:
 // tracked spans, seed tombstones, and the recorded branch. All three are that
@@ -355,7 +342,7 @@ func dropReworkRoot(led *reworkLedger, rootKey string) {
 // keeps a branch the agent keeps working on from going quiet for good.
 func releaseReworkSpans(session Session, root, rootKey string) {
 	tracked := 0
-	peekReworkLedger(func(led *reworkLedger) { tracked = len(led.Roots[rootKey]) })
+	peekReworkRoot(rootKey, func(led *reworkLedger) { tracked = len(led.Roots[rootKey]) })
 	if tracked == 0 {
 		return // nothing tracked — no lock, and no evidence spent on a no-op
 	}
@@ -368,7 +355,7 @@ func releaseReworkSpans(session Session, root, rootKey string) {
 	// all-checkouts view — which is the side the two-view rule requires, since a
 	// wider view here can only ever raise a mark and suppress a later seed.
 	evidence := newReworkSeedEvidence(root, session.TaskRoot, "", siblingLineage{})
-	mutateReworkLedger(func(led *reworkLedger) {
+	mutateReworkRoot(rootKey, func(led *reworkLedger) {
 		tracked := led.Roots[rootKey]
 		if len(tracked) == 0 {
 			return
@@ -386,7 +373,7 @@ func releaseReworkSpans(session Session, root, rootKey string) {
 // branch has merged back to the default branch, so surviving AI lines pass to the
 // durability engine and a future branch never remaps against stale ranges.
 func clearReworkLedger(rootKey string) {
-	mutateReworkLedger(func(led *reworkLedger) {
+	mutateReworkRoot(rootKey, func(led *reworkLedger) {
 		dropReworkRoot(led, rootKey)
 	})
 }
@@ -398,7 +385,7 @@ func clearReworkLedger(rootKey string) {
 // on the next branch.
 func reworkLedgerHasRoot(rootKey string) bool {
 	has := false
-	peekReworkLedger(func(led *reworkLedger) {
+	peekReworkRoot(rootKey, func(led *reworkLedger) {
 		_, inRoots := led.Roots[rootKey]
 		_, inSeeded := led.Seeded[rootKey]
 		_, inAdopting := led.Adopting[rootKey]
@@ -413,7 +400,7 @@ func reworkLedgerHasRoot(rootKey string) bool {
 // poll loop needs both together on every pre-merge root and reading them
 // separately would double the locked reads per poll.
 func reworkLedgerBranchState(rootKey string) (branch string, adopting bool) {
-	peekReworkLedger(func(led *reworkLedger) {
+	peekReworkRoot(rootKey, func(led *reworkLedger) {
 		branch, adopting = led.Branches[rootKey], led.Adopting[rootKey]
 	})
 	return branch, adopting
@@ -424,7 +411,7 @@ func reworkLedgerBranchState(rootKey string) (branch string, adopting bool) {
 // outright. Called only once the root's cursor has reached its head, so no
 // commit of the adopted branch is still owed a fold.
 func finishReworkAdoption(rootKey string) {
-	mutateReworkLedger(func(led *reworkLedger) {
+	mutateReworkRoot(rootKey, func(led *reworkLedger) {
 		if _, ok := led.Adopting[rootKey]; !ok {
 			return
 		}
@@ -445,7 +432,7 @@ func finishReworkAdoption(rootKey string) {
 // exactly what makes the replay necessary. The marker is what carries that
 // obligation past this poll — see reworkLedger.Adopting.
 func adoptReworkBranch(rootKey, branch string) {
-	mutateReworkLedger(func(led *reworkLedger) {
+	mutateReworkRoot(rootKey, func(led *reworkLedger) {
 		if led.Branches[rootKey] == branch {
 			return
 		}
@@ -589,7 +576,7 @@ func foldReworkCommit(session Session, root, sha, diff string, files []attrFile,
 	rootKey := gitWatchRootKey(root)
 
 	var verdicts []event.Event
-	mutateReworkLedger(func(led *reworkLedger) {
+	mutateReworkRoot(rootKey, func(led *reworkLedger) {
 		tracked := led.Roots[rootKey]
 		if tracked == nil {
 			tracked = map[string][]durTrackedRange{}
