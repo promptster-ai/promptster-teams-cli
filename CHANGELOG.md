@@ -6,6 +6,24 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.45.3] — 2026-12-10
+
+### Fixed
+
+- The `watch` daemon still spent about a third of a core on a busy machine
+  after 0.45.2. Two causes:
+  - Durability and rework state now live in one small file per repo
+    (`durability/<root>.json`, `rework/<root>.json` under the state dir)
+    instead of one file for every repo. `durability.json` had reached 11 MB,
+    and every poll decoded, copied and re-encoded all of it for each of its
+    ~380 repos. The old file is split once, all or nothing, the first time
+    the new version touches it: it is kept until every repo is written, and
+    while it can't be split, the watcher skips its poll rather than move a
+    cursor past work it couldn't record. (#342)
+  - Each repo's `packed-refs` is read once per poll instead of once per
+    sibling worktree per polled worktree (287 × 286 reads per commit to main
+    with 287 worktrees). HEAD is still read on every lookup. (#345)
+
 ## [0.45.2] — 2026-12-10
 
 ### Fixed
