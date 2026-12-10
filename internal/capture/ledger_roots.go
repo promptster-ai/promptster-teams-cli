@@ -92,6 +92,20 @@ func (s rootStore[T]) foldLegacyUnlocked() bool {
 	if json.Unmarshal(data, &led) != nil || !s.valid(led) {
 		return os.Rename(path, path+".unreadable") == nil
 	}
+	// A fold that fails partway, up to removing the old file, takes back what it
+	// wrote, so its retry doesn't mistake those copies for a root's own, newer,
+	// file (and drop an older daemon's later writes to the old file).
+	var copied []string
+	split := false // the first split made the whole folder
+	undo := func() bool {
+		if split {
+			_ = os.RemoveAll(s.folder())
+		}
+		for _, key := range copied {
+			_ = os.Remove(s.file(key))
+		}
+		return false
+	}
 	if info, err := os.Stat(s.folder()); err == nil && !info.IsDir() {
 		return false // the store's folder is taken by something else: keep the old file
 	} else if os.IsNotExist(err) {
@@ -107,18 +121,10 @@ func (s rootStore[T]) foldLegacyUnlocked() bool {
 			_ = os.RemoveAll(staging)
 			return false
 		}
+		split = true
 	} else if err != nil {
 		return false
 	} else {
-		// A fold that fails partway takes back the copies it made, so its retry
-		// doesn't mistake them for a root's own, newer, file.
-		var copied []string
-		undo := func() bool {
-			for _, key := range copied {
-				_ = os.Remove(s.file(key))
-			}
-			return false
-		}
 		for _, key := range s.roots(led) {
 			info, err := os.Stat(s.file(key))
 			switch {
@@ -137,7 +143,7 @@ func (s rootStore[T]) foldLegacyUnlocked() bool {
 			}
 		}
 	}
-	return os.Remove(path) == nil
+	return os.Remove(path) == nil || undo()
 }
 
 // decodes reports whether a root's own file holds a ledger this binary reads.

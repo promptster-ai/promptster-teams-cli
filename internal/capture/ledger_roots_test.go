@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"testing"
 
 	"github.com/promptster-ai/promptster-teams-cli/internal/state"
@@ -209,5 +210,42 @@ func TestUnreadableLegacyLedgerIsKeptAside(t *testing.T) {
 	mutateReworkRoot("a", func(led *reworkLedger) { led.Branches = map[string]string{"a": "feat"} })
 	if b, _ := reworkLedgerBranchState("a"); b != "feat" {
 		t.Fatalf("store unusable after setting the unreadable file aside: %q", b)
+	}
+}
+
+// A fold whose last step, removing the old file, fails takes back its copies
+// too, the first split's whole folder included.
+func TestLegacyFoldUndoneWhenOldFileStays(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs a directory its owner can't write to")
+	}
+	dir := t.TempDir()
+	t.Setenv("PROMPTSTER_STATE_DIR", dir)
+	writeLegacy(t, "durability.json", `{"v":1,"roots":{},"cursors":{"a":"old-a"}}`)
+	// The lock file and the store folder must already exist for a fold to
+	// write at all once the state dir is read-only.
+	if err := os.WriteFile(durabilityStore.legacyPath()+".lock", nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(durabilityStore.folder(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+
+	if durabilityStore.usable() {
+		t.Fatal("store usable while the old file could not be removed")
+	}
+	if _, err := os.Stat(durabilityStore.file("a")); !os.IsNotExist(err) {
+		t.Fatal("a failed fold left its copy behind")
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeLegacy(t, "durability.json", `{"v":1,"roots":{},"cursors":{"a":"newer-a"}}`)
+	if c, ok := durabilityCursor("a"); !ok || c != "newer-a" {
+		t.Fatalf("root a = %q (ok=%v) after the retried fold, want newer-a", c, ok)
 	}
 }
