@@ -314,6 +314,12 @@ func loadDurabilityLedger() durabilityLedger {
 	return led
 }
 
+// peekDurabilityLedger runs a read-only fn on the ledger without copying it
+// (see ledgerCache.view): fn must not change or keep anything it reaches.
+func peekDurabilityLedger(fn func(led *durabilityLedger)) {
+	peekLedger(&durabilityLedgerCache, durabilityLedgerPath(), readDurabilityLedgerUnlocked, fn)
+}
+
 // mutateDurabilityLedger runs load -> fn -> save as ONE locked read-modify-write.
 // Separately locking the load and the save (as load+save above do) is not atomic
 // across processes: with several CLI sessions sharing the state dir, a range
@@ -838,6 +844,31 @@ func harvestDurable(session Session, root, rootKey string, nowMs int64) []event.
 	aiPathKnown := func(path string) bool { _, ok := ledgerLookup(scope, marks, path); return ok }
 	writeStamp := func(path string) int64 { m, _ := ledgerLookup(scope, marks, path); return m.WriteMs }
 
+	// Nearly every root, on nearly every poll, has nothing matured and no
+	// tombstone to prune. Checking that on the ledger in place skips the
+	// mutate's copy-and-compare of the whole ledger, which per root per poll was
+	// the daemon's constant CPU. The mutate below re-decides under its own lock.
+	work := false
+	peekDurabilityLedger(func(led *durabilityLedger) {
+		for path := range led.Seeded[rootKey] {
+			if !aiPathKnown(path) {
+				work = true
+				return
+			}
+		}
+		for _, ranges := range led.Roots[rootKey] {
+			for _, r := range ranges {
+				if nowMs-r.BornTsMs >= durabilityWindowMs {
+					work = true
+					return
+				}
+			}
+		}
+	})
+	if !work {
+		return nil
+	}
+
 	var matured []harvested
 	mutateDurabilityLedger(func(led *durabilityLedger) {
 		// Before the early return, deliberately: an emptied root is precisely the
@@ -945,7 +976,9 @@ func inventoryLiving(session Session, root, rootKey string, nowMs int64) []event
 		living []durTrackedRange
 	}
 	var due []snapshot
-	mutateDurabilityLedger(func(led *durabilityLedger) {
+	// Only reads (the throttle stamp is written below, after delivery), so it
+	// peeks rather than copying and comparing the whole ledger.
+	peekDurabilityLedger(func(led *durabilityLedger) {
 		last := led.Inventoried[rootKey]
 		// A zero/missing entry means "never inventoried" and always fires. A FUTURE
 		// entry means the host clock moved BACKWARDS (an NTP correction, a laptop
