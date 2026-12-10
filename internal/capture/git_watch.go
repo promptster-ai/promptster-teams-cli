@@ -1,6 +1,7 @@
 package capture
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -526,7 +527,7 @@ func checkoutHeadSig(checkout string) (string, bool) {
 		return "", false
 	}
 	packed, ok := r.packedRaw()
-	if !ok || strings.Contains(string(packed), " refs/replace/") {
+	if !ok || bytes.Contains(packed, []byte(" refs/replace/")) {
 		return "", false
 	}
 	_, sha, ok := r.head()
