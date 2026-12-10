@@ -511,12 +511,12 @@ func (m *heldMemoT) store(checkout, headSig string, asked []string, read map[str
 // moving (a shallow clone, grafts, replace refs); the caller then asks git
 // without the memo.
 func checkoutHeadSig(checkout string) (string, bool) {
-	if sig, ok, hit := pollHeadSigs.get(checkout); hit {
-		return sig, ok
+	if e, hit := pollHeadSigs.get(checkout); hit && (!e.ok || e.unchanged()) {
+		return e.sig, e.ok
 	}
-	sig, ok := readCheckoutHeadSig(checkout)
-	pollHeadSigs.put(checkout, sig, ok)
-	return sig, ok
+	e := readCheckoutHeadSig(checkout)
+	pollHeadSigs.put(checkout, e)
+	return e.sig, e.ok
 }
 
 // pollHeadSigs remembers each checkout's HEAD signature for ONE git-watch poll.
@@ -528,6 +528,12 @@ func checkoutHeadSig(checkout string) (string, bool) {
 // the poll already treats the repository as one snapshot, so a HEAD that moves
 // mid-poll is seen on the next poll, as it would be had it moved just after.
 // Outside a poll (tests, other callers) nothing is remembered.
+//
+// What can change ancestry without moving HEAD (shallow, grafts, replace refs)
+// is not left to the poll's snapshot: commitsHeldBy keeps its answers across
+// polls under the HEAD sha, so one read while a replacement briefly existed
+// would outlive it. Each hit rechecks those with a few stats (unchanged), and
+// packed-refs, whose read is what this memo saves, by its size and mtime.
 var pollHeadSigs headSigMemo
 
 type headSigMemo struct {
@@ -536,8 +542,34 @@ type headSigMemo struct {
 }
 
 type headSig struct {
-	sig string
-	ok  bool
+	sig    string
+	ok     bool
+	common string      // the repository's common git dir, when ok
+	packed os.FileInfo // packed-refs as it was read (nil: none), when ok
+}
+
+// unchanged reports whether nothing that could change ancestry without moving
+// HEAD has appeared since e was read.
+func (e headSig) unchanged() bool {
+	if ancestryOverridden(e.common) {
+		return false
+	}
+	now, err := os.Stat(filepath.Join(e.common, "packed-refs"))
+	if e.packed == nil || err != nil {
+		return e.packed == nil && os.IsNotExist(err)
+	}
+	return now.Size() == e.packed.Size() && now.ModTime().Equal(e.packed.ModTime())
+}
+
+// ancestryOverridden reports a shallow clone, grafts, or a loose replace ref.
+func ancestryOverridden(common string) bool {
+	for _, p := range []string{"shallow", filepath.Join("info", "grafts")} {
+		if _, err := os.Stat(filepath.Join(common, p)); err == nil {
+			return true
+		}
+	}
+	replaced, err := os.ReadDir(filepath.Join(common, "refs", "replace"))
+	return err == nil && len(replaced) > 0
 }
 
 // begin starts remembering for one poll and returns the call that ends it.
@@ -552,46 +584,46 @@ func (h *headSigMemo) begin() func() {
 	}
 }
 
-func (h *headSigMemo) get(checkout string) (sig string, ok, hit bool) {
+func (h *headSigMemo) get(checkout string) (headSig, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	e, hit := h.m[checkout]
-	return e.sig, e.ok, hit
+	return e, hit
 }
 
-func (h *headSigMemo) put(checkout, sig string, ok bool) {
+func (h *headSigMemo) put(checkout string, e headSig) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.m != nil {
-		h.m[checkout] = headSig{sig: sig, ok: ok}
+		h.m[checkout] = e
 	}
 }
 
 // readCheckoutHeadSig is checkoutHeadSig read from the files now.
-func readCheckoutHeadSig(checkout string) (string, bool) {
+func readCheckoutHeadSig(checkout string) headSig {
 	r, ok := openFileRefs(checkout)
 	if !ok {
-		return "", false
+		return headSig{}
 	}
 	// Ancestry can also change while HEAD stays put: deepening a shallow clone,
 	// grafts, or `git replace`. Such repositories are not memoized at all.
-	for _, p := range []string{"shallow", filepath.Join("info", "grafts")} {
-		if _, err := os.Stat(filepath.Join(r.common, p)); err == nil {
-			return "", false
-		}
+	if ancestryOverridden(r.common) {
+		return headSig{}
 	}
-	if replaced, err := os.ReadDir(filepath.Join(r.common, "refs", "replace")); err == nil && len(replaced) > 0 {
-		return "", false
+	// Stat before the read: a write in between shows as a change on the next hit.
+	packedInfo, err := os.Stat(filepath.Join(r.common, "packed-refs"))
+	if err != nil && !os.IsNotExist(err) {
+		return headSig{}
 	}
 	packed, ok := r.packedRaw()
 	if !ok || strings.Contains(string(packed), " refs/replace/") {
-		return "", false
+		return headSig{}
 	}
 	_, sha, ok := r.head()
 	if !ok || sha == "" {
-		return "", false // unborn, or mid-update: no memo this time
+		return headSig{} // unborn, or mid-update: no memo this time
 	}
-	return sha, true
+	return headSig{sig: sha, ok: true, common: r.common, packed: packedInfo}
 }
 
 // checkoutGitDirs returns checkout's own git dir and its repository's common

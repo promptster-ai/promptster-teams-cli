@@ -52,3 +52,43 @@ func TestHeadSigIsReadOncePerPoll(t *testing.T) {
 		t.Fatal("the next poll served the last poll's HEAD")
 	}
 }
+
+// A replace ref that appears mid-poll is seen on the next lookup in that poll,
+// loose or packed, so no ancestry answer is computed under it and kept by HEAD.
+func TestHeadSigMemoRechecksReplaceRefs(t *testing.T) {
+	isolateCaptureRoots(t)
+	repo := t.TempDir()
+	gitInitWithRemote(t, repo)
+	if err := os.WriteFile(filepath.Join(repo, "a"), []byte("a"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitCmd(t, repo, "add", "a")
+	gitCmd(t, repo, "commit", "-q", "-m", "a")
+	gitCmd(t, repo, "commit", "-q", "--allow-empty", "-m", "b")
+
+	end := pollHeadSigs.begin()
+	defer func() { end() }()
+	if _, ok := checkoutHeadSig(repo); !ok {
+		t.Fatal("plain repo not memoizable")
+	}
+	gitCmd(t, repo, "replace", "HEAD", "HEAD~1")
+	if _, ok := checkoutHeadSig(repo); ok {
+		t.Fatal("a loose replace ref added mid-poll was not seen")
+	}
+	end()
+
+	// The same through packed-refs, in a fresh poll that first memoized it clean.
+	gitCmd(t, repo, "replace", "-d", "HEAD")
+	end = pollHeadSigs.begin()
+	if _, ok := checkoutHeadSig(repo); !ok {
+		t.Fatal("repo not memoizable once the replace ref was gone")
+	}
+	gitCmd(t, repo, "replace", "HEAD", "HEAD~1")
+	gitCmd(t, repo, "pack-refs", "--all")
+	if entries, _ := os.ReadDir(filepath.Join(repo, ".git", "refs", "replace")); len(entries) != 0 {
+		t.Fatal("pack-refs left the replace ref loose")
+	}
+	if _, ok := checkoutHeadSig(repo); ok {
+		t.Fatal("a packed replace ref was not seen")
+	}
+}
