@@ -291,10 +291,6 @@ func mutateReworkRoot(rootKey string, fn func(led *reworkLedger)) { reworkStore.
 // loadReworkLedger reads every root into one ledger. For tests and tooling.
 func loadReworkLedger() reworkLedger { return reworkStore.loadAll() }
 
-// mutateReworkLedger runs fn over every root at once. For tests and tooling;
-// product code mutates one root with mutateReworkRoot.
-func mutateReworkLedger(fn func(led *reworkLedger)) { reworkStore.mutateAll(fn) }
-
 // dropReworkRoot removes every trace of a root from an already-open ledger:
 // tracked spans, seed tombstones, and the recorded branch. All three are that
 // branch's state and expire together — leaving the tombstones behind would block

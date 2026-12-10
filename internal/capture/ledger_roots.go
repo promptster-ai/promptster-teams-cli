@@ -45,34 +45,74 @@ func (s rootStore[T]) legacyPath() string { return filepath.Join(state.StateDir(
 
 // locked runs fn under the store's lock, the same lock file the single-file
 // ledger used, so an older binary's writer and this one exclude each other.
+// While the old single file can't be split (see foldLegacyUnlocked) fn does not
+// run at all: the store neither reads nor writes, so nothing reads a root as
+// empty and nothing writes over what the old file still holds. Callers already
+// treat a ledger they can't use as "nothing to do"; the next touch retries.
 func (s rootStore[T]) locked(fn func()) {
 	_ = sign.WithBufferLock(s.legacyPath()+".lock", func() error {
-		s.foldLegacyUnlocked()
-		fn()
+		if s.foldLegacyUnlocked() {
+			fn()
+		}
 		return nil
 	})
 }
 
-// foldLegacyUnlocked moves the old single file into per-root files and removes
-// it. A root that already has its own file keeps it: the legacy file can only
-// reappear from an older binary still running (a daemon not yet restarted after
-// an upgrade), and the per-root file is the newer state.
-func (s rootStore[T]) foldLegacyUnlocked() {
+// foldLegacyUnlocked moves the old single file into per-root files, all or
+// nothing, and reports whether the store is usable.
+//
+// First split: every root is written into a staging folder, which is renamed
+// into place in one step; any failure removes the staging folder and keeps the
+// old file. Later, the old file can only reappear from an older binary still
+// running (a daemon not yet restarted after an upgrade): its roots that have no
+// file of their own are added, and a root's own file, the newer state, is kept.
+// An old file that doesn't decode is kept aside as <name>.unreadable, and the
+// store starts empty, as the single file's reader treated it.
+func (s rootStore[T]) foldLegacyUnlocked() bool {
 	path := s.legacyPath()
 	// #nosec G304 -- fixed file name under the state dir, not user input.
 	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return true
+	}
 	if err != nil {
-		return
+		return false
 	}
 	var led T
-	if json.Unmarshal(data, &led) == nil && s.valid(led) {
+	if json.Unmarshal(data, &led) != nil || !s.valid(led) {
+		return os.Rename(path, path+".unreadable") == nil
+	}
+	if _, err := os.Stat(s.folder()); os.IsNotExist(err) {
+		staging := s.folder() + ".split"
+		_ = os.RemoveAll(staging)
 		for _, key := range s.roots(led) {
-			if _, err := os.Stat(s.file(key)); err != nil && !s.writeUnlocked(key, led, nil) {
-				return // keep the legacy file until every root is out of it; retried next touch
+			if !s.writeIn(staging, key, led, nil) {
+				_ = os.RemoveAll(staging)
+				return false
+			}
+		}
+		if err := os.MkdirAll(staging, 0o700); err != nil || os.Rename(staging, s.folder()) != nil {
+			_ = os.RemoveAll(staging)
+			return false
+		}
+	} else if err != nil {
+		return false
+	} else {
+		for _, key := range s.roots(led) {
+			info, err := os.Stat(s.file(key))
+			switch {
+			case err == nil && info.Mode().IsRegular():
+				continue // the root's own, newer, file
+			case os.IsNotExist(err):
+				if !s.writeIn(s.folder(), key, led, nil) {
+					return false
+				}
+			default:
+				return false // something unusable at the root's path: keep the old file
 			}
 		}
 	}
-	_ = os.Remove(path)
+	return os.Remove(path) == nil
 }
 
 // readUnlocked returns a root's ledger and the bytes it was read from. A
@@ -95,17 +135,24 @@ func (s rootStore[T]) readUnlocked(key string) (T, []byte) {
 
 // writeUnlocked saves key's entries of led, skipping the write when the bytes
 // are what was read, and removing the file once the root has no entries left.
-// It reports whether the root is saved (a key that can't be a file name never
-// is). Best-effort for callers, like the single-file ledger: I/O failure never
-// blocks them; only the legacy split checks it.
+// It reports whether the root is saved (a key that can't be a file name is
+// dropped). Best-effort for callers, like the single-file ledger: I/O failure
+// never blocks them; only the legacy split checks it.
 func (s rootStore[T]) writeUnlocked(key string, led T, prev []byte) bool {
+	return s.writeIn(s.folder(), key, led, prev)
+}
+
+// writeIn is writeUnlocked into dir (the store's folder, or the first split's
+// staging folder).
+func (s rootStore[T]) writeIn(dir, key string, led T, prev []byte) bool {
 	if !rootFileKey.MatchString(key) {
 		return true // nothing a file could hold; dropping it loses nothing readable
 	}
 	own := s.only(led, key)
+	file := filepath.Join(dir, key+".json")
 	if len(s.roots(own)) == 0 {
 		if prev != nil {
-			_ = os.Remove(s.file(key))
+			_ = os.Remove(file)
 		}
 		return true
 	}
@@ -116,14 +163,14 @@ func (s rootStore[T]) writeUnlocked(key string, led T, prev []byte) bool {
 	if bytes.Equal(data, prev) {
 		return true
 	}
-	if err := os.MkdirAll(s.folder(), 0o700); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return false
 	}
-	tmp := s.file(key) + ".tmp"
+	tmp := file + ".tmp"
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return false
 	}
-	if err := os.Rename(tmp, s.file(key)); err != nil {
+	if err := os.Rename(tmp, file); err != nil {
 		_ = os.Remove(tmp)
 		return false
 	}

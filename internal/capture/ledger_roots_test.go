@@ -136,7 +136,12 @@ func TestLegacySplitKeepsFileWhenAWriteFails(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "durability"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	_ = durabilityCursor("a")
+	// Until the split succeeds the store neither reads nor writes: no root reads
+	// as empty-and-baselined, and nothing is written over the old file's state.
+	if c := durabilityCursor("a"); c != "" {
+		t.Fatalf("store read %q while the split was blocked", c)
+	}
+	advanceDurabilityCursor("a", "would-overwrite")
 	mustStat(t, filepath.Join(dir, "durability.json"))
 
 	if err := os.Remove(filepath.Join(dir, "durability")); err != nil {
@@ -147,5 +152,21 @@ func TestLegacySplitKeepsFileWhenAWriteFails(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "durability.json")); !os.IsNotExist(err) {
 		t.Fatal("legacy file left after a successful split")
+	}
+}
+
+// An old file that doesn't decode is kept aside, not deleted, and the store
+// starts empty, as the single file's reader treated it.
+func TestUnreadableLegacyLedgerIsKeptAside(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PROMPTSTER_STATE_DIR", dir)
+	writeLegacy(t, "rework.json", `{"v":1,"roots":`)
+	if reworkLedgerHasRoot("a") {
+		t.Fatal("an unreadable old file produced a root")
+	}
+	mustStat(t, filepath.Join(dir, "rework.json.unreadable"))
+	mutateReworkRoot("a", func(led *reworkLedger) { led.Branches = map[string]string{"a": "feat"} })
+	if b, _ := reworkLedgerBranchState("a"); b != "feat" {
+		t.Fatalf("store unusable after setting the unreadable file aside: %q", b)
 	}
 }
