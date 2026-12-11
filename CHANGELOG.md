@@ -6,6 +6,17 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.45.4] — 2026-12-10
+
+### Fixed
+
+- macOS: an upgrade left the old `watch` daemon running, with "launchctl
+  bootstrap failed: exit status 5: Input/output error" and a hint to run
+  `promptster-teams autostart enable`. Re-pointing autostart unloaded the job
+  and loaded it again at once, before launchd had stopped the old watcher.
+  It now waits (up to ~10 s) for the old job to go and retries the load; if
+  it still can't load, the same hint is shown. (#347)
+
 ## [0.45.3] — 2026-12-10
 
 ### Fixed
