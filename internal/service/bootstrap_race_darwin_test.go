@@ -59,6 +59,16 @@ func TestBootstrapWaitsForTeardownAndRetries(t *testing.T) {
 	}
 }
 
+// A job that never leaves (bootout failed, or a teardown past the wait) is the
+// old registration: bootstrap's failure is reported, never taken as success.
+func TestBootstrapFailsWhileOldJobStaysLoaded(t *testing.T) {
+	f := &fakeLaunchd{loaded: true, failing: 100}
+	useFake(t, f)
+	if err := bootstrapWhenGone("/x.plist"); err == nil {
+		t.Fatal("an old registration that never left was reported as a successful load")
+	}
+}
+
 // A bootstrap that never succeeds still reports the failure, so the caller can
 // tell the engineer to run `autostart enable`.
 func TestBootstrapGivesUp(t *testing.T) {

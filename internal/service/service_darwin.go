@@ -59,7 +59,8 @@ var sleep = time.Sleep
 // once), the bootstrap failed, and the old daemon kept running until the
 // engineer ran `autostart enable` by hand or logged in again. So wait for the
 // job to leave the domain, and retry the bootstrap a few times besides, since
-// "gone from print" can still race the teardown.
+// "gone from print" can still race the teardown. If it never loads, the error
+// stands and the caller tells the engineer to run `autostart enable`.
 func bootstrapWhenGone(plist string) error {
 	for i := 0; i < 50; i++ { // up to ~10 s for a watcher to exit
 		if _, err := launchctl("print", guiTarget(true)); err != nil {
@@ -70,11 +71,12 @@ func bootstrapWhenGone(plist string) error {
 	var out []byte
 	var err error
 	for attempt := 1; attempt <= 5; attempt++ {
+		// Only bootstrap's own success counts. A job that `print` still finds may
+		// be the old registration, which points at the same binary path, so it
+		// can't be told from the new one; reporting that as success would hide a
+		// failed repair and its "run autostart enable" hint.
 		if out, err = launchctl("bootstrap", guiTarget(false), plist); err == nil {
 			return nil
-		}
-		if _, perr := launchctl("print", guiTarget(true)); perr == nil {
-			return nil // loaded after all (a concurrent enable, or a late success)
 		}
 		sleep(time.Duration(attempt) * 500 * time.Millisecond)
 	}
