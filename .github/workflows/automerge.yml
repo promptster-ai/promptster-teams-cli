@@ -42,10 +42,11 @@ on:
     types: [created, edited]
   pull_request_review:
     types: [submitted]
-  pull_request_review_thread:
-    types: [resolved, unresolved]
-  # No pull_request_review trigger: the decision reads check runs and issue
-  # comments only, never reviews, so every review event was a billed no-op.
+  # No pull_request_review_thread trigger: Actions does not accept it (it is a
+  # webhook-only event), and listing it makes GitHub reject this whole file, so
+  # no event runs the gate at all. Resolving the last thread needs no event of
+  # its own: CodeRabbit approves only once none is open, and that approval
+  # fires pull_request_review above.
 
 # One decision at a time per PR — and never lose the run the PR can see.
 #
@@ -106,7 +107,6 @@ jobs:
        github.event.check_run.app.slug == 'coderabbitai') ||
       (github.event_name == 'pull_request_review' &&
        github.event.review.user.login == 'coderabbitai[bot]') ||
-      github.event_name == 'pull_request_review_thread' ||
       (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
        contains(github.event.comment.body, 'verified: verify-teams-cli'))
     runs-on: ubuntu-latest
